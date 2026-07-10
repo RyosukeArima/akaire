@@ -37,7 +37,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 VERSION = "1.0.0"
-DEFAULT_PORT = 7777
+DEFAULT_PORT = int(os.environ.get("AKAIRE_DEFAULT_PORT", "7777"))
+AUTO_PORT_FALLBACK_ATTEMPTS = 50
 DEFAULT_BIND = "127.0.0.1"
 MAX_BODY_BYTES = 1024 * 1024
 ID_ALPHABET = string.ascii_lowercase + string.digits
@@ -3612,6 +3613,34 @@ def stop_auxiliary_server(server: Optional[ThreadingHTTPServer]) -> None:
     server.server_close()
 
 
+def bind_review_server(
+    bind: str, requested_port: Optional[int], handler: type[SecureHandler]
+) -> Tuple[Optional[ThreadingHTTPServer], int, Optional[OSError]]:
+    if requested_port is not None:
+        try:
+            return ThreadingHTTPServer((bind, requested_port), handler), requested_port, None
+        except OSError as exc:
+            return None, requested_port, exc
+    # Explicit --port means "must be this port"; omitted --port means "any free
+    # port near the default is fine", so only the latter scans candidates.
+    last_error: Optional[OSError] = None
+    for offset in range(AUTO_PORT_FALLBACK_ATTEMPTS + 1):
+        candidate = DEFAULT_PORT + offset
+        try:
+            return ThreadingHTTPServer((bind, candidate), handler), candidate, None
+        except OSError as exc:
+            last_error = exc
+    return None, DEFAULT_PORT, last_error
+
+
+def report_bind_failure(requested_port: Optional[int], exc: Optional[OSError]) -> None:
+    if requested_port is not None:
+        print(f"error: port {requested_port} is unavailable: {exc}", file=sys.stderr)
+    else:
+        port_range = f"{DEFAULT_PORT}-{DEFAULT_PORT + AUTO_PORT_FALLBACK_ATTEMPTS}"
+        print(f"error: no available port found in {port_range}: {exc}", file=sys.stderr)
+
+
 def run_server(args: argparse.Namespace) -> int:
     html_path = real_path(args.html_path)
     if not html_path.is_file():
@@ -3621,18 +3650,19 @@ def run_server(args: argparse.Namespace) -> int:
     store = FeedbackStore(feedback_path, html_path.stem, str(html_path))
     shutdown_state = AutoShutdownState(enabled=not args.no_auto_shutdown)
     handler = make_handler(store, args.bind, shutdown_state, html_path=html_path)
-    try:
-        server = ThreadingHTTPServer((args.bind, int(args.port)), handler)
-    except OSError as exc:
-        print(f"error: port {args.port} is unavailable: {exc}", file=sys.stderr)
+    server, port, bind_error = bind_review_server(args.bind, args.port, handler)
+    if server is None:
+        report_bind_failure(args.port, bind_error)
         return 1
-    url = f"http://localhost:{args.port}/"
+    if args.port is None and port != DEFAULT_PORT:
+        print(f"port {DEFAULT_PORT} は使用中のため {port} を使用します")
+    url = f"http://localhost:{port}/"
     warn_non_loopback_bind(args.bind)
     print(f"サーバー起動: {url}")
     print(f"保存先: {feedback_path}")
     if (os.environ.get("AKAIRE_NO_BROWSER") or os.environ.get("HTML_REVIEW_NO_BROWSER")) != "1":
         webbrowser.open(url)
-    ipv6_server = start_ipv6_loopback_server(int(args.port), handler) if args.bind == DEFAULT_BIND else None
+    ipv6_server = start_ipv6_loopback_server(port, handler) if args.bind == DEFAULT_BIND else None
     try:
         serve_forever(server, shutdown_state)
     except KeyboardInterrupt:
@@ -3653,12 +3683,13 @@ def run_proxy(args: argparse.Namespace) -> int:
     store = FeedbackStore(feedback_path, "proxy", args.target_url)
     shutdown_state = AutoShutdownState(enabled=not args.no_auto_shutdown)
     handler = make_handler(store, args.bind, shutdown_state, proxy_target=target)
-    try:
-        server = ThreadingHTTPServer((args.bind, int(args.port)), handler)
-    except OSError as exc:
-        print(f"error: port {args.port} is unavailable: {exc}", file=sys.stderr)
+    server, port, bind_error = bind_review_server(args.bind, args.port, handler)
+    if server is None:
+        report_bind_failure(args.port, bind_error)
         return 1
-    review_url = f"http://localhost:{args.port}{target.initial_request_target}"
+    if args.port is None and port != DEFAULT_PORT:
+        print(f"port {DEFAULT_PORT} は使用中のため {port} を使用します")
+    review_url = f"http://localhost:{port}{target.initial_request_target}"
     warn_non_loopback_bind(args.bind, proxy=True)
     print(f"プロキシ起動: {review_url} -> {target.origin_url} ({target.pinned_ip})")
     if target.has_initial_route:
@@ -3666,7 +3697,7 @@ def run_proxy(args: argparse.Namespace) -> int:
     print(f"保存先: {feedback_path}")
     if (os.environ.get("AKAIRE_NO_BROWSER") or os.environ.get("HTML_REVIEW_NO_BROWSER")) != "1":
         webbrowser.open(review_url)
-    ipv6_server = start_ipv6_loopback_server(int(args.port), handler) if args.bind == DEFAULT_BIND else None
+    ipv6_server = start_ipv6_loopback_server(port, handler) if args.bind == DEFAULT_BIND else None
     try:
         serve_forever(server, shutdown_state)
     except KeyboardInterrupt:
@@ -4012,7 +4043,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     serve = subparsers.add_parser("serve", help="serve a local HTML file with review UI")
     serve.add_argument("html_path")
-    serve.add_argument("--port", type=int, default=DEFAULT_PORT)
+    serve.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"port to bind (default: auto-select from {DEFAULT_PORT} if omitted)",
+    )
     serve.add_argument(
         "--bind",
         default=DEFAULT_BIND,
@@ -4024,7 +4060,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     proxy = subparsers.add_parser("proxy", help="proxy a local dev server and inject review UI into HTML")
     proxy.add_argument("target_url")
-    proxy.add_argument("--port", type=int, default=DEFAULT_PORT)
+    proxy.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"port to bind (default: auto-select from {DEFAULT_PORT} if omitted)",
+    )
     proxy.add_argument(
         "--bind",
         default=DEFAULT_BIND,

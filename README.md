@@ -109,6 +109,7 @@ akaire は認証機構を持たないローカルツールで、トラストバ�
 | 変数 | 用途 | 既定値 |
 | --- | --- | --- |
 | `AKAIRE_NO_BROWSER` | `1` の場合、起動時にブラウザを開かない | 未設定 |
+| `AKAIRE_DEFAULT_PORT` | `--port` 未指定時に自動選択を試みる起点ポート（使用中なら +1 ずつ最大50個先まで空きポートを探す） | `7777` |
 | `AKAIRE_SHUTDOWN_GRACE_SECONDS` | 最後の session 終了後に自動終了するまでの猶予秒数 | `10` |
 | `AKAIRE_IDLE_TIMEOUT_SECONDS` | session がない状態、または heartbeat が途絶えた状態のタイムアウト秒数 | `300` |
 | `AKAIRE_HEARTBEAT_SWEEP_SECONDS` | session の失効を確認する間隔（秒） | `15` |

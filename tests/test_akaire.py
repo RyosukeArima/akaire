@@ -3141,3 +3141,73 @@ def test_63_list_command_survives_non_dict_comment_entries(tmp_path: Path):
     assert "Traceback" not in result.stderr
     data = json.loads(result.stdout)
     assert [comment["id"] for comment in data["comments"]] == ["c_ok"]
+
+
+def test_64_serve_without_port_falls_back_to_free_port_when_default_is_busy(tmp_path: Path):
+    html_path = tmp_path / "sample.html"
+    html_path.write_text("<!doctype html><html><body><p id='target'>Target</p></body></html>", encoding="utf-8")
+    occupied_port = free_port()
+    occupying = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupying.bind(("127.0.0.1", occupied_port))
+    occupying.listen(1)
+    env = os.environ.copy()
+    env["AKAIRE_NO_BROWSER"] = "1"
+    env["AKAIRE_SHUTDOWN_GRACE_SECONDS"] = "1"
+    env["AKAIRE_DEFAULT_PORT"] = str(occupied_port)
+    env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "serve", str(html_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        assert proc.stdout is not None
+        fallback_notice = None
+        started_url = None
+        deadline = time.time() + 10.0
+        while time.time() < deadline and started_url is None:
+            line = proc.stdout.readline()
+            if not line:
+                assert proc.poll() is not None, "process exited without producing startup output"
+                break
+            if f"port {occupied_port} は使用中のため" in line:
+                fallback_notice = line
+            if "サーバー起動: http://localhost:" in line:
+                started_url = line
+        assert started_url is not None, "did not observe a startup line before timeout"
+        assert fallback_notice is not None, "did not observe the fallback-port notice line"
+        resolved_port = int(started_url.rsplit(":", 1)[1].rstrip("/\n"))
+        assert resolved_port != occupied_port
+        assert occupied_port < resolved_port <= occupied_port + 50
+        wait_http(resolved_port)
+    finally:
+        stop_proc(proc)
+        occupying.close()
+
+
+def test_65_serve_with_explicit_port_still_fails_fast_when_busy(tmp_path: Path):
+    html_path = tmp_path / "sample.html"
+    html_path.write_text("<!doctype html><html><body><p id='target'>Target</p></body></html>", encoding="utf-8")
+    occupied_port = free_port()
+    occupying = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupying.bind(("127.0.0.1", occupied_port))
+    occupying.listen(1)
+    env = os.environ.copy()
+    env["AKAIRE_NO_BROWSER"] = "1"
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "serve", str(html_path), "--port", str(occupied_port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        returncode = proc.wait(timeout=10)
+        assert returncode == 1
+        stderr = read_stderr(proc)
+        assert f"error: port {occupied_port} is unavailable" in stderr
+    finally:
+        stop_proc(proc)
+        occupying.close()

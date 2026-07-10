@@ -1,0 +1,3143 @@
+from __future__ import annotations
+
+import gzip
+import http.client
+import json
+import os
+import runpy
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parent
+SCRIPT = ROOT.parent / "akaire"
+USE_LOCAL_ORIGIN = object()
+REVIEW_PREFIX = "/__akaire__"
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def wait_http(port: int, path: str = "/", timeout: float = 5.0) -> None:
+    deadline = time.time() + timeout
+    last_error: Exception | None = None
+    while time.time() < deadline:
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+            conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+            conn.getresponse().read()
+            conn.close()
+            return
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            time.sleep(0.05)
+    raise AssertionError(f"server did not start on {port}: {last_error}")
+
+
+def post_json(
+    port: int,
+    path: str,
+    payload: dict,
+    host: str | None = None,
+    origin: str | None | object = USE_LOCAL_ORIGIN,
+) -> tuple[int, bytes]:
+    body = json.dumps(payload).encode()
+    headers = {"Host": host or f"127.0.0.1:{port}", "Content-Type": "application/json"}
+    if origin is USE_LOCAL_ORIGIN:
+        headers["Origin"] = f"http://127.0.0.1:{port}"
+    elif origin:
+        headers["Origin"] = origin
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("POST", path, body=body, headers=headers)
+    response = conn.getresponse()
+    data = response.read()
+    conn.close()
+    return response.status, data
+
+
+def get(
+    port: int,
+    path: str = "/",
+    host: str | None = None,
+    origin: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    headers = {"Host": host or f"127.0.0.1:{port}"}
+    if origin:
+        headers["Origin"] = origin
+    if extra_headers:
+        headers.update(extra_headers)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("GET", path, headers=headers)
+    response = conn.getresponse()
+    data = response.read()
+    headers_out = {k.lower(): v for k, v in response.getheaders()}
+    status = response.status
+    conn.close()
+    return status, headers_out, data
+
+
+def load_script_globals() -> dict:
+    return runpy.run_path(str(SCRIPT))
+
+
+def start_review_server(
+    tmp_path: Path, *extra: str, env_extra: dict[str, str] | None = None
+) -> tuple[subprocess.Popen[str], int, Path, Path]:
+    html_path = tmp_path / "sample.html"
+    html_path.write_text(
+        "<!doctype html><html><head><title>Sample</title></head>"
+        "<body><main><button data-testid='open-modal'>Open</button>"
+        "<div id='modal-root'></div><p id='target'>Target copy</p></main></body></html>",
+        encoding="utf-8",
+    )
+    port = free_port()
+    env = os.environ.copy()
+    env["AKAIRE_NO_BROWSER"] = "1"
+    env["AKAIRE_SHUTDOWN_GRACE_SECONDS"] = "1"
+    if env_extra:
+        env.update(env_extra)
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "serve", str(html_path), "--port", str(port), *extra],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    wait_http(port)
+    return proc, port, html_path, tmp_path / "sample.feedback.json"
+
+
+def start_review_server_for_html(html_path: Path, *extra: str) -> tuple[subprocess.Popen[str], int, Path, Path]:
+    port = free_port()
+    env = os.environ.copy()
+    env["AKAIRE_NO_BROWSER"] = "1"
+    env["AKAIRE_SHUTDOWN_GRACE_SECONDS"] = "1"
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "serve", str(html_path), "--port", str(port), *extra],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    wait_http(port)
+    return proc, port, html_path, html_path.with_name(f"{html_path.stem}.feedback.json")
+
+
+def stop_proc(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+
+
+def read_stderr(proc: subprocess.Popen[str]) -> str:
+    assert proc.stderr is not None
+    return proc.stderr.read()
+
+
+def write_feedback(path: Path, comments: list[dict]) -> None:
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "report": "sample",
+                "report_path": "sample.html",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "comments": comments,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    path.chmod(0o600)
+
+
+class TargetHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        return
+
+    def do_GET(self):
+        if self.path == "/app.js":
+            body = b"console.log('asset');"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/next")
+            self.end_headers()
+            return
+        if self.path == "/redirect-relative":
+            self.send_response(302)
+            self.send_header("Location", "/next")
+            self.end_headers()
+            return
+        if self.path == "/redirect-external":
+            self.send_response(302)
+            self.send_header("Location", "https://example.com/elsewhere")
+            self.end_headers()
+            return
+        if self.path == "/set-cookie":
+            body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header(
+                "Set-Cookie",
+                "session=abc123; Secure; Domain=app.example.com; SameSite=None; Path=/; HttpOnly",
+            )
+            self.send_header("Set-Cookie", "plain=value; Path=/")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        body = b"<!doctype html><html><body><h1>Proxy Target</h1></body></html>"
+        self.send_response(200)
+        if self.path == "/xfo-sameorigin":
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_HEAD(self):
+        body = b"<!doctype html><html><body><h1>Proxy Target</h1></body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+
+    def do_PUT(self):
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        payload = self.rfile.read(length) if length else b""
+        body = json.dumps({"received": len(payload)}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture()
+def target_server():
+    port = free_port()
+    server = ThreadingHTTPServer(("127.0.0.1", port), TargetHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield port
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.fixture()
+def path_echo_server():
+    seen: list[str] = []
+    expected = "/agents/hypothesis/customer/peatix?tab=overview"
+
+    class PathEchoHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_GET(self):
+            seen.append(self.path)
+            if self.path != expected:
+                body = f"unexpected path: {self.path}".encode()
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = f"<!doctype html><html><body><h1>{self.path}</h1></body></html>".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    port = free_port()
+    server = ThreadingHTTPServer(("127.0.0.1", port), PathEchoHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield port, seen, expected
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def start_proxy(
+    tmp_path: Path, target_url: str, *extra: str, ready_path: str = "/"
+) -> tuple[subprocess.Popen[str], int, Path]:
+    port = free_port()
+    feedback = tmp_path / "proxy.feedback.json"
+    env = os.environ.copy()
+    env["AKAIRE_NO_BROWSER"] = "1"
+    env["AKAIRE_SHUTDOWN_GRACE_SECONDS"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "proxy",
+            target_url,
+            "--port",
+            str(port),
+            "--feedback-json",
+            str(feedback),
+            *extra,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    # A GET on "/" forwards through to the upstream; deliberately slow/one-shot
+    # upstream fixtures (e.g. the SSE simulator) pass a review-API ready_path
+    # instead so readiness polling never touches the upstream at all.
+    wait_http(port, ready_path)
+    return proc, port, feedback
+
+
+def mcp_request(proc: subprocess.Popen[str], request: dict) -> dict:
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    proc.stdin.write(json.dumps(request) + "\n")
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    assert line
+    return json.loads(line)
+
+
+def mcp_tool_payload(response: dict) -> dict:
+    return json.loads(response["result"]["content"][0]["text"])
+
+
+def test_01_mcp_stdio_server_starts(tmp_path: Path):
+    version = subprocess.run([str(SCRIPT), "--version"], check=True, capture_output=True, text=True)
+    assert version.stdout.strip() == "akaire 1.0.0"
+    feedback = tmp_path / "mcp.feedback.json"
+    write_feedback(feedback, [])
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "mcp", str(feedback)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        response = mcp_request(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert response["result"]["serverInfo"]["name"] == "akaire"
+        tools = mcp_request(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        assert {tool["name"] for tool in tools["result"]["tools"]} >= {
+            "read_comments",
+            "reply_comment",
+            "resolve_comment",
+            "reopen_comment",
+            "watch_comments",
+        }
+    finally:
+        stop_proc(proc)
+
+
+def test_02_mcp_tools_read_reply_resolve_reopen(tmp_path: Path):
+    feedback = tmp_path / "mcp.feedback.json"
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_one",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Target",
+                "body": "Need fix",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "mcp", str(feedback)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        mcp_request(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        read = mcp_request(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "read_comments", "arguments": {"status": "open"}},
+            },
+        )
+        assert "c_one" in read["result"]["content"][0]["text"]
+        reply = mcp_request(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "reply_comment", "arguments": {"comment_id": "c_one", "body": "Fixed"}},
+            },
+        )
+        assert "claude" in reply["result"]["content"][0]["text"]
+        resolved = mcp_request(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "resolve_comment", "arguments": {"comment_id": "c_one"}},
+            },
+        )
+        assert '"status": "resolved"' in resolved["result"]["content"][0]["text"]
+        reopened = mcp_request(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "reopen_comment", "arguments": {"comment_id": "c_one"}},
+            },
+        )
+        assert '"status": "open"' in reopened["result"]["content"][0]["text"]
+    finally:
+        stop_proc(proc)
+
+
+def test_03_mcp_watch_comments_long_poll_detects_user_comment(tmp_path: Path):
+    feedback = tmp_path / "watch.feedback.json"
+    write_feedback(feedback, [])
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "mcp", str(feedback)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        mcp_request(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+
+        def add_comment():
+            time.sleep(0.5)
+            write_feedback(
+                feedback,
+                [
+                    {
+                        "id": "c_new",
+                        "route": "/",
+                        "selector": "#target",
+                        "selected_text": "Target",
+                        "body": "New user comment",
+                        "status": "open",
+                        "author": "user",
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "updated_at": "2026-01-01T00:00:00Z",
+                        "replies": [],
+                    }
+                ],
+            )
+
+        threading.Thread(target=add_comment, daemon=True).start()
+        started = time.time()
+        response = mcp_request(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "watch_comments", "arguments": {"timeout_seconds": 5}},
+            },
+        )
+        assert time.time() - started < 5
+        payload = mcp_tool_payload(response)
+        assert payload["count"] == 1
+        assert payload["events"][0]["type"] == "comment"
+        assert payload["events"][0]["comment"]["id"] == "c_new"
+    finally:
+        stop_proc(proc)
+
+
+def test_03b_mcp_watch_comments_batches_multiple_new_user_comments(tmp_path: Path):
+    feedback = tmp_path / "watch_batch.feedback.json"
+    write_feedback(feedback, [])
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "mcp", str(feedback)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        mcp_request(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+
+        def add_comments():
+            time.sleep(0.5)
+            write_feedback(
+                feedback,
+                [
+                    {
+                        "id": "c_first",
+                        "route": "/",
+                        "selector": "#first",
+                        "selected_text": "First",
+                        "body": "First user comment",
+                        "status": "open",
+                        "author": "user",
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "updated_at": "2026-01-01T00:00:00Z",
+                        "replies": [],
+                    },
+                    {
+                        "id": "c_second",
+                        "route": "/",
+                        "selector": "#second",
+                        "selected_text": "Second",
+                        "body": "Second user comment",
+                        "status": "open",
+                        "author": "user",
+                        "created_at": "2026-01-01T00:01:00Z",
+                        "updated_at": "2026-01-01T00:01:00Z",
+                        "replies": [],
+                    },
+                ],
+            )
+
+        threading.Thread(target=add_comments, daemon=True).start()
+        response = mcp_request(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "watch_comments", "arguments": {"timeout_seconds": 5}},
+            },
+        )
+        payload = mcp_tool_payload(response)
+        assert payload["count"] == 2
+        assert [event["comment"]["id"] for event in payload["events"]] == ["c_first", "c_second"]
+    finally:
+        stop_proc(proc)
+
+
+def test_03c_export_includes_comment_route(tmp_path: Path):
+    feedback = tmp_path / "export.feedback.json"
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_route",
+                "route": "/alpha?tab=overview",
+                "selector": "#target",
+                "selected_text": "Target",
+                "body": "Needs route context",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "export", str(feedback)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "## [c_route] [open] #target" in result.stdout
+    assert "- Route: /alpha?tab=overview" in result.stdout
+
+
+def test_03d_export_escapes_markdown_active_comment_fields(tmp_path: Path):
+    feedback = tmp_path / "export_escape.feedback.json"
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_escape",
+                "route": "/<route>",
+                "selector": "#target\n# injected heading",
+                "selected_text": "<em>Target</em>\n> quoted",
+                "body": "<script>alert(1)</script>\n# forged heading\n![pixel](http://example.test/pixel.png)\n---",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [
+                    {
+                        "id": "r_escape",
+                        "author": "<bot>",
+                        "body": "# reply heading\n![reply](http://example.test/reply.png)",
+                        "created_at": "2026-01-01T00:01:00Z",
+                    }
+                ],
+            }
+        ],
+    )
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "export", str(feedback)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    output = result.stdout
+    assert "<script>" not in output
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in output
+    assert "\n# forged heading" not in output
+    assert "\\# forged heading" in output
+    assert "\n![pixel]" not in output
+    assert "\\![pixel]" in output
+    assert "\\---" in output
+    assert "## [c_escape] [open] #target \\# injected heading" in output
+    assert "> &lt;em&gt;Target&lt;/em&gt;\n> &gt; quoted" in output
+    assert "by &lt;bot&gt;) \\# reply heading \\![reply]" in output
+
+
+def test_04_05_06_spa_observer_route_hydration_logic_is_injected(tmp_path: Path):
+    proc, port, _html, _feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        status, _headers, body = get(port)
+        text = body.decode()
+        assert status == 200
+        assert "new MutationObserver" in text
+        assert "document.hidden" in text
+        assert "visibilitychange" in text
+        assert "popstate" in text
+        assert "hashchange" in text
+        assert 'document.addEventListener("scroll", scheduleBadgeRender, { capture: true, passive: true })' in text
+        assert 'document.addEventListener("transitionend", scheduleBadgeRender, true)' in text
+        assert 'document.addEventListener("animationend", scheduleBadgeRender, true)' in text
+        assert 'window.addEventListener("load", scheduleBadgeRender, { passive: true })' in text
+        assert "document.fonts.ready" in text
+        assert "new ResizeObserver(scheduleBadgeRender)" in text
+        assert "1500" in text
+        assert "retryCount >= 5" in text
+        assert "30000" not in text
+    finally:
+        stop_proc(proc)
+
+
+def test_07_proxy_injects_html(tmp_path: Path, target_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_server}")
+    try:
+        status, headers, body = get(port)
+        assert status == 200
+        assert headers["x-content-type-options"] == "nosniff"
+        text = body.decode()
+        assert "akaire-script" in text
+        assert "Proxy Target" in text
+    finally:
+        stop_proc(proc)
+
+
+def test_08_proxy_passthrough_js_without_injection(tmp_path: Path, target_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_server}")
+    try:
+        status, headers, body = get(port, "/app.js")
+        assert status == 200
+        assert headers["content-type"] == "application/javascript"
+        assert b"akaire-script" not in body
+        assert body == b"console.log('asset');"
+    finally:
+        stop_proc(proc)
+
+
+def test_09_proxy_rejects_private_ip_without_allow_remote(tmp_path: Path):
+    port = free_port()
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "proxy",
+            "http://192.168.1.1:9999",
+            "--port",
+            str(port),
+            "--feedback-json",
+            str(tmp_path / "x.feedback.json"),
+        ],
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert proc.returncode == 1
+    assert "loopback" in proc.stderr
+
+
+def test_10_proxy_does_not_follow_redirects(tmp_path: Path, target_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_server}")
+    try:
+        status, headers, body = get(port, "/redirect")
+        assert status == 302
+        assert headers["location"] == f"http://localhost:{port}/next"
+        assert body == b""
+    finally:
+        stop_proc(proc)
+
+
+def test_11_host_header_rejected(tmp_path: Path):
+    proc, port, _html, _feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        status, _headers, body = get(port, "/", host="evil.com")
+        assert status == 421
+        assert b"host not allowed" in body
+    finally:
+        stop_proc(proc)
+
+
+def test_12_origin_rejected_for_api(tmp_path: Path):
+    proc, port, _html, _feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        status, _headers, body = get(port, REVIEW_PREFIX + "/api/comments", origin="https://evil.com")
+        assert status == 403
+        assert b"origin not allowed" in body
+    finally:
+        stop_proc(proc)
+
+
+def test_12b_post_without_origin_is_rejected(tmp_path: Path):
+    proc, port, _html, _feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        status, body = post_json(
+            port,
+            REVIEW_PREFIX + "/api/comments",
+            {"selector": "#target", "body": "Originless write", "selected_text": "Target"},
+            origin=None,
+        )
+        assert status == 403
+        assert b"Origin header required" in body
+        assert b"akaire CLI" in body
+    finally:
+        stop_proc(proc)
+
+
+def test_13_xss_safe_sink_and_script_body_stored_as_text(tmp_path: Path):
+    proc, port, _html, _feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        status, data = post_json(
+            port,
+            REVIEW_PREFIX + "/api/comments",
+            {"selector": "#target", "body": "<script>alert(1)</script>", "selected_text": "Target"},
+        )
+        assert status == 201
+        assert b"<script>alert(1)</script>" in data
+        code = SCRIPT.read_text(encoding="utf-8")
+        assert ".textContent" in code
+        assert "innerHTML" not in code
+    finally:
+        stop_proc(proc)
+
+
+def test_14_feedback_json_permission_0600(tmp_path: Path):
+    proc, _port, _html, feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        assert feedback.exists()
+        assert oct(feedback.stat().st_mode & 0o777) == "0o600"
+    finally:
+        stop_proc(proc)
+
+
+def test_14b_serve_feedback_json_option_uses_custom_api_store(tmp_path: Path):
+    custom_feedback = tmp_path / "custom" / "chosen.feedback.json"
+    proc, port, _html, default_feedback = start_review_server(
+        tmp_path,
+        "--feedback-json",
+        str(custom_feedback),
+        "--no-auto-shutdown",
+    )
+    try:
+        assert custom_feedback.exists()
+        assert not default_feedback.exists()
+        status, body = post_json(
+            port,
+            REVIEW_PREFIX + "/api/comments",
+            {"route": "/custom", "selector": "#target", "body": "Custom path comment", "selected_text": "Target copy"},
+        )
+        assert status == 201
+        assert json.loads(body)["body"] == "Custom path comment"
+
+        status, _headers, body = get(port, REVIEW_PREFIX + "/api/comments")
+        assert status == 200
+        comments = json.loads(body)
+        assert len(comments) == 1
+        assert comments[0]["route"] == "/custom"
+
+        saved = json.loads(custom_feedback.read_text(encoding="utf-8"))
+        assert saved["comments"][0]["body"] == "Custom path comment"
+    finally:
+        stop_proc(proc)
+
+
+def test_15_default_bind_is_loopback_only(tmp_path: Path):
+    proc, port, _html, _feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        output = subprocess.run(
+            [sys.executable, "-c", f"import socket; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1',{port})); print(s.getpeername()[0]); s.close()"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert output.stdout.strip() == "127.0.0.1"
+    finally:
+        stop_proc(proc)
+
+
+def test_15b_default_loopback_bind_does_not_warn(tmp_path: Path):
+    proc, _port, _html, _feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        pass
+    finally:
+        stop_proc(proc)
+    assert "WARNING: akaire is bound" not in read_stderr(proc)
+
+
+def test_15c_non_loopback_serve_bind_warns(tmp_path: Path):
+    proc, _port, _html, _feedback = start_review_server(
+        tmp_path,
+        "--bind",
+        "0.0.0.0",
+        "--no-auto-shutdown",
+    )
+    try:
+        pass
+    finally:
+        stop_proc(proc)
+    stderr = read_stderr(proc)
+    assert "WARNING: akaire is bound to 0.0.0.0 without authentication" in stderr
+    assert "hosts on the same network can read/write comments" in stderr
+    assert "Use only on trusted networks" in stderr
+
+
+def test_15d_non_loopback_proxy_bind_warns_about_upstream(tmp_path: Path, target_server: int):
+    proc, _port, _feedback = start_proxy(
+        tmp_path,
+        f"http://127.0.0.1:{target_server}",
+        "--bind",
+        "0.0.0.0",
+    )
+    try:
+        pass
+    finally:
+        stop_proc(proc)
+    stderr = read_stderr(proc)
+    assert "WARNING: akaire is bound to 0.0.0.0 without authentication" in stderr
+    assert "hosts on the same network can read/write comments and reach the upstream dev server" in stderr
+
+
+def test_16_no_inner_html_literal_in_implementation():
+    assert "innerHTML" not in SCRIPT.read_text(encoding="utf-8")
+
+
+def test_17_auto_shutdown_after_last_tab_closed(tmp_path: Path):
+    proc, port, _html, _feedback = start_review_server(tmp_path)
+    post_json(port, REVIEW_PREFIX + "/api/session-start", {"tab_id": "tab1"})
+    post_json(port, REVIEW_PREFIX + "/api/session-end", {"tab_id": "tab1"})
+    proc.wait(timeout=5)
+    assert proc.returncode == 0
+
+
+def test_18_no_auto_shutdown_keeps_process_alive(tmp_path: Path):
+    proc, port, _html, _feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        post_json(port, REVIEW_PREFIX + "/api/session-start", {"tab_id": "tab1"})
+        post_json(port, REVIEW_PREFIX + "/api/session-end", {"tab_id": "tab1"})
+        time.sleep(1.5)
+        assert proc.poll() is None
+    finally:
+        stop_proc(proc)
+
+
+def test_19_multiple_tabs_only_shutdown_after_all_closed(tmp_path: Path):
+    proc, port, _html, _feedback = start_review_server(tmp_path)
+    post_json(port, REVIEW_PREFIX + "/api/session-start", {"tab_id": "tab1"})
+    post_json(port, REVIEW_PREFIX + "/api/session-start", {"tab_id": "tab2"})
+    post_json(port, REVIEW_PREFIX + "/api/session-end", {"tab_id": "tab1"})
+    time.sleep(1.5)
+    assert proc.poll() is None
+    post_json(port, REVIEW_PREFIX + "/api/session-end", {"tab_id": "tab2"})
+    proc.wait(timeout=5)
+    assert proc.returncode == 0
+
+
+def test_20_proxy_html_sets_x_frame_options_deny(tmp_path: Path, target_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_server}")
+    try:
+        status, headers, body = get(port)
+        assert status == 200
+        assert headers["x-frame-options"] == "DENY"
+        assert b"akaire-script" in body
+
+        status, headers, body = get(port, "/xfo-sameorigin")
+        assert status == 200
+        assert headers["x-frame-options"] == "DENY"
+        assert b"akaire-script" in body
+    finally:
+        stop_proc(proc)
+
+
+def test_21_safe_header_value_rejects_cr_lf_nul():
+    namespace = load_script_globals()
+    safe_header_value = namespace["safe_header_value"]
+    assert safe_header_value("plain value") == "plain value"
+    for value in ["bad\rvalue", "bad\nvalue", "bad\x00value"]:
+        with pytest.raises(ValueError):
+            safe_header_value(value)
+
+
+def test_22_link_local_host_and_origin_rejected():
+    namespace = load_script_globals()
+    assert namespace["is_allowed_host"]("169.254.169.254:7777", "0.0.0.0") is False
+    assert namespace["is_allowed_origin"]("http://169.254.169.254:7777", "0.0.0.0") is False
+
+
+def test_23_proxy_html_sets_no_store_cache_control(tmp_path: Path, target_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_server}")
+    try:
+        status, headers, body = get(port)
+        assert status == 200
+        assert headers["cache-control"] == "no-store"
+        assert b"akaire-script" in body
+    finally:
+        stop_proc(proc)
+
+
+def test_24_csp_with_unsafe_inline_is_left_untouched():
+    # Regression test: a CSP that already grants 'unsafe-inline' must NOT get a
+    # nonce appended. Per the CSP spec, the mere presence of a nonce-source (or
+    # hash-source) makes browsers disregard 'unsafe-inline' entirely, which
+    # would silently break every un-nonced inline <script>/<style> the host
+    # page emits itself (e.g. CSS-in-JS runtime style injection).
+    namespace = load_script_globals()
+    patch_csp_value = namespace["patch_csp_value"]
+
+    permissive_csp = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+        "style-src 'self' 'unsafe-inline'"
+    )
+    patched, ok = patch_csp_value(permissive_csp, "TESTNONCE")
+    assert ok is True
+    assert patched == permissive_csp
+    assert "nonce-TESTNONCE" not in patched
+
+
+def test_25_csp_without_unsafe_inline_gets_nonce():
+    namespace = load_script_globals()
+    patch_csp_value = namespace["patch_csp_value"]
+
+    strict_csp = "default-src 'self'; script-src 'self'; style-src 'self'"
+    patched, ok = patch_csp_value(strict_csp, "TESTNONCE")
+    assert ok is True
+    assert "'nonce-TESTNONCE'" in patched.split("script-src")[1].split(";")[0]
+    assert "'nonce-TESTNONCE'" in patched.split("style-src")[1].split(";")[0]
+
+
+def test_26_csp_with_none_is_reported_blocked():
+    namespace = load_script_globals()
+    patch_csp_value = namespace["patch_csp_value"]
+
+    blocked_csp = "default-src 'self'; script-src 'none'"
+    _patched, ok = patch_csp_value(blocked_csp, "TESTNONCE")
+    assert ok is False
+
+
+def test_27_modal_overlay_context_prevents_badge_on_similar_modal(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "modal_review.html"
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Modal review fixture</title>
+  <style>
+    body { font-family: sans-serif; min-height: 760px; margin: 0; }
+    .review-dialog {
+      position: fixed;
+      top: 96px;
+      left: 96px;
+      width: 340px;
+      padding: 24px;
+      border: 1px solid #777;
+      background: #fff;
+      box-shadow: 0 16px 48px rgba(0, 0, 0, 0.18);
+    }
+    .review-target {
+      display: inline-block;
+      margin-top: 16px;
+      padding: 12px 18px;
+      border: 0;
+      background: #1f5fbf;
+      color: #fff;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div id="modal-host">
+      <div id="modal-a" class="review-dialog sales-modal" role="dialog" aria-modal="true">
+        <h1>Alpha Opportunity</h1>
+        <p>Pipeline review</p>
+        <button class="review-target primary-action" type="button">Approve plan</button>
+      </div>
+    </div>
+  </main>
+  <script>
+    window.showModalB = function () {
+      var host = document.getElementById("modal-host");
+      var dialog = document.createElement("div");
+      dialog.id = "modal-b";
+      dialog.className = "review-dialog sales-modal";
+      dialog.setAttribute("role", "dialog");
+      dialog.setAttribute("aria-modal", "true");
+      var title = document.createElement("h1");
+      title.textContent = "Beta Renewal";
+      var copy = document.createElement("p");
+      copy.textContent = "Pipeline review";
+      var button = document.createElement("button");
+      button.className = "review-target primary-action";
+      button.type = "button";
+      button.textContent = "Approve plan";
+      dialog.appendChild(title);
+      dialog.appendChild(copy);
+      dialog.appendChild(button);
+      host.replaceChildren(dialog);
+    };
+  </script>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    proc, port, _html, feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 700})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector("#akaire-floating-button")
+                page.locator("#akaire-floating-button").click()
+                page.locator("#modal-a .review-target").click()
+                page.locator("#akaire-comment-body").fill("Check alpha target")
+                page.locator(".akaire-modal-button.primary").click()
+                page.wait_for_selector(".akaire-element-badge")
+
+                stored = json.loads(feedback.read_text(encoding="utf-8"))
+                assert stored["comments"][0]["selector"].startswith("akaire-text:button:")
+                overlay = stored["comments"][0]["element_context"]["overlay"]
+                assert overlay["tag"] == "div"
+                assert overlay["text"].startswith("Alpha Opportunity")
+
+                page.evaluate("window.showModalB()")
+                page.wait_for_function(
+                    """() => {
+                      const target = document.querySelector("#modal-b .review-target");
+                      if (!target) return false;
+                      const targetRect = target.getBoundingClientRect();
+                      return Array.from(document.querySelectorAll(".akaire-element-badge")).every((badge) => {
+                        const rect = badge.getBoundingClientRect();
+                        return rect.right <= targetRect.left ||
+                          rect.left >= targetRect.right ||
+                          rect.bottom <= targetRect.top ||
+                          rect.top >= targetRect.bottom;
+                      });
+                    }""",
+                    timeout=3000,
+                )
+                result = page.evaluate(
+                    """() => {
+                      const targetRect = document.querySelector("#modal-b .review-target").getBoundingClientRect();
+                      const badges = Array.from(document.querySelectorAll(".akaire-element-badge")).map((badge) => {
+                        const rect = badge.getBoundingClientRect();
+                        return {
+                          left: rect.left,
+                          top: rect.top,
+                          right: rect.right,
+                          bottom: rect.bottom
+                        };
+                      });
+                      const overlapping = badges.some((rect) => !(rect.right <= targetRect.left ||
+                        rect.left >= targetRect.right ||
+                        rect.bottom <= targetRect.top ||
+                        rect.top >= targetRect.bottom));
+                      return {badgeCount: badges.length, targetRect: {
+                        left: targetRect.left,
+                        top: targetRect.top,
+                        right: targetRect.right,
+                        bottom: targetRect.bottom
+                      }, badges, overlapping};
+                    }"""
+                )
+                assert result["overlapping"] is False
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_28_legacy_feedback_without_overlay_field_still_loads(tmp_path: Path):
+    html_path = tmp_path / "legacy.html"
+    html_path.write_text(
+        "<!doctype html><html><body><main><p id='target'>Target copy</p></main></body></html>",
+        encoding="utf-8",
+    )
+    feedback = tmp_path / "legacy.feedback.json"
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_legacy",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Target copy",
+                "body": "legacy comment",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+                "element_context": {"tag": "p", "text": "Target copy"},
+            }
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        status, _headers, body = get(port, REVIEW_PREFIX + "/api/comments")
+        assert status == 200
+        comments = json.loads(body)
+        assert len(comments) == 1
+        assert comments[0]["id"] == "c_legacy"
+        assert comments[0]["element_context"] == {"tag": "p", "text": "Target copy"}
+    finally:
+        stop_proc(proc)
+
+
+def test_29_proxy_target_url_path_is_initial_only_and_request_path_is_not_prefixed(tmp_path: Path, path_echo_server):
+    target_port, seen, expected = path_echo_server
+    target_url = f"http://127.0.0.1:{target_port}{expected}#details"
+    proc, port, _feedback = start_proxy(tmp_path, target_url)
+    try:
+        status, _headers, body = get(port, expected)
+        assert status == 200
+        assert expected.encode() in body
+        assert b"akaire-script" in body
+
+        status, _headers, body = get(port, expected)
+        assert status == 200
+        assert expected.encode() in body
+        assert seen[-2:] == [expected, expected]
+        assert expected.replace("/agents/", "/agents/agents/") not in seen
+
+        namespace = load_script_globals()
+        target = namespace["ProxyTarget"](target_url, False)
+        assert target.initial_request_target == expected + "#details"
+        assert target.path_for(expected) == expected
+        assert target.path_for("/") == "/"
+    finally:
+        stop_proc(proc)
+
+
+def test_30_proxy_skips_akaire_injection_for_iframe_fetch_dest(tmp_path: Path, target_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_server}")
+    try:
+        status, headers, body = get(port, "/", extra_headers={"Sec-Fetch-Dest": "iframe"})
+        assert status == 200
+        assert b"Proxy Target" in body
+        assert b"akaire-script" not in body
+        assert "x-frame-options" not in headers
+
+        status, headers, body = get(port, "/", extra_headers={"Sec-Fetch-Dest": "document"})
+        assert status == 200
+        assert b"akaire-script" in body
+        assert headers["x-frame-options"] == "DENY"
+
+        status, _headers, body = get(port)
+        assert status == 200
+        assert b"akaire-script" in body
+    finally:
+        stop_proc(proc)
+
+
+def test_31_comment_list_shows_all_routes_while_badges_stay_on_current_route(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "routes.html"
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Route fixture</title>
+  <style>
+    body { font-family: sans-serif; min-height: 720px; padding: 48px; }
+    .target { display: block; width: 220px; margin: 0 0 72px; padding: 20px; border: 1px solid #999; }
+  </style>
+</head>
+<body>
+  <main>
+    <p id="target-alpha" class="target">Alpha route target</p>
+    <p id="target-beta" class="target">Beta route target</p>
+  </main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("routes.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_alpha",
+                "route": "/alpha",
+                "selector": "#target-alpha",
+                "selected_text": "Alpha route target",
+                "body": "Alpha route comment",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            },
+            {
+                "id": "c_beta",
+                "route": "/beta",
+                "selector": "#target-beta",
+                "selected_text": "Beta route target",
+                "body": "Beta route comment",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:01:00Z",
+                "updated_at": "2026-01-01T00:01:00Z",
+                "replies": [],
+            },
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 700})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector("#akaire-panel")
+                page.evaluate(
+                    """() => {
+                      history.pushState({}, "", "/alpha");
+                      window.dispatchEvent(new PopStateEvent("popstate"));
+                    }"""
+                )
+                page.wait_for_function(
+                    """() => document.querySelectorAll(".akaire-card").length === 2 &&
+                      document.querySelectorAll(".akaire-element-badge").length === 1"""
+                )
+                list_text = page.locator("#akaire-list").inner_text()
+                assert "Alpha route comment" in list_text
+                assert "Beta route comment" in list_text
+                assert "/alpha" in list_text
+                assert "/beta" in list_text
+                assert page.locator("#akaire-count").inner_text() == "2/2"
+
+                result = page.evaluate(
+                    """() => {
+                      const badge = document.querySelector(".akaire-element-badge").getBoundingClientRect();
+                      const alpha = document.querySelector("#target-alpha").getBoundingClientRect();
+                      const beta = document.querySelector("#target-beta").getBoundingClientRect();
+                      const overlaps = (a, b) => !(a.right <= b.left || a.left >= b.right ||
+                        a.bottom <= b.top || a.top >= b.bottom);
+                      return {alpha: overlaps(badge, alpha), beta: overlaps(badge, beta)};
+                    }"""
+                )
+                assert result == {"alpha": True, "beta": False}
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_32_selector_collision_uses_text_context_after_dom_reorder(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "selector_collision.html"
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Selector collision fixture</title>
+  <style>
+    body { font-family: sans-serif; min-height: 620px; padding: 48px; }
+    .target-list { display: grid; gap: 56px; width: 260px; }
+    .review-target { display: block; width: 220px; padding: 18px; border: 1px solid #777; background: #fff; }
+  </style>
+</head>
+<body>
+  <main>
+    <div id="targets" class="target-list">
+      <button class="review-target primary-action" data-testid="same-action" type="button">Alpha target</button>
+      <button class="review-target primary-action" data-testid="same-action" type="button">Beta target</button>
+    </div>
+  </main>
+  <script>
+    window.reverseTargets = function () {
+      var host = document.getElementById("targets");
+      host.appendChild(host.firstElementChild);
+    };
+  </script>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("selector_collision.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_alpha",
+                "route": "/",
+                "selector": 'button[data-testid="same-action"]',
+                "selected_text": "Alpha target",
+                "body": "Alpha stays pinned",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+                "element_context": {
+                    "tag": "button",
+                    "classes": ["review-target", "primary-action"],
+                    "text": "Alpha target",
+                    "position": {"x": 48, "y": 48, "width": 220, "height": 56},
+                },
+            }
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 700})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector(".akaire-element-badge")
+                page.wait_for_function(
+                    """() => {
+                      const badge = document.querySelector(".akaire-element-badge");
+                      const alpha = Array.from(document.querySelectorAll(".review-target"))
+                        .find((el) => el.textContent.trim() === "Alpha target");
+                      const beta = Array.from(document.querySelectorAll(".review-target"))
+                        .find((el) => el.textContent.trim() === "Beta target");
+                      if (!badge || !alpha || !beta) return false;
+                      const overlaps = (a, b) => !(a.right <= b.left || a.left >= b.right ||
+                        a.bottom <= b.top || a.top >= b.bottom);
+                      return overlaps(badge.getBoundingClientRect(), alpha.getBoundingClientRect()) &&
+                        !overlaps(badge.getBoundingClientRect(), beta.getBoundingClientRect());
+                    }"""
+                )
+
+                page.evaluate("window.reverseTargets()")
+                page.wait_for_function(
+                    """() => {
+                      const first = document.querySelector(".review-target");
+                      const badge = document.querySelector(".akaire-element-badge");
+                      const alpha = Array.from(document.querySelectorAll(".review-target"))
+                        .find((el) => el.textContent.trim() === "Alpha target");
+                      const beta = Array.from(document.querySelectorAll(".review-target"))
+                        .find((el) => el.textContent.trim() === "Beta target");
+                      if (!badge || !alpha || !beta || first.textContent.trim() !== "Beta target") return false;
+                      const overlaps = (a, b) => !(a.right <= b.left || a.left >= b.right ||
+                        a.bottom <= b.top || a.top >= b.bottom);
+                      return overlaps(badge.getBoundingClientRect(), alpha.getBoundingClientRect()) &&
+                        !overlaps(badge.getBoundingClientRect(), beta.getBoundingClientRect());
+                    }"""
+                )
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_33_comment_list_is_own_scroll_container_for_many_comments(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "many_comments.html"
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Many comments fixture</title>
+  <style>
+    body { font-family: sans-serif; min-height: 900px; padding: 32px; }
+    .target { margin: 0 0 12px; padding: 10px; border: 1px solid #999; }
+  </style>
+</head>
+<body>
+  <main>
+"""
+        + "\n".join(f"    <p id='target-{idx}' class='target'>Target copy {idx}</p>" for idx in range(20))
+        + """
+  </main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("many_comments.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": f"c_{idx:02d}",
+                "route": "/",
+                "selector": f"#target-{idx}",
+                "selected_text": f"Target copy {idx}",
+                "body": f"Comment body {idx}",
+                "status": "open",
+                "author": "user",
+                "created_at": f"2026-01-01T00:{idx:02d}:00Z",
+                "updated_at": f"2026-01-01T00:{idx:02d}:00Z",
+                "replies": [],
+            }
+            for idx in range(20)
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 520})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_function(
+                    """() => {
+                      const list = document.querySelector("#akaire-list");
+                      return list && document.querySelectorAll(".akaire-card").length === 20 &&
+                        list.scrollHeight > list.clientHeight;
+                    }"""
+                )
+                metrics = page.evaluate(
+                    """() => {
+                      const list = document.querySelector("#akaire-list");
+                      const rect = list.getBoundingClientRect();
+                      return {
+                        scrollHeight: list.scrollHeight,
+                        clientHeight: list.clientHeight,
+                        top: rect.top,
+                        bottom: rect.bottom,
+                        viewportHeight: window.innerHeight
+                      };
+                    }"""
+                )
+                assert metrics["scrollHeight"] > metrics["clientHeight"]
+                assert metrics["clientHeight"] <= metrics["viewportHeight"]
+                assert metrics["top"] >= 0
+                assert metrics["bottom"] <= metrics["viewportHeight"] + 1
+
+                page.evaluate(
+                    """() => {
+                      const list = document.querySelector("#akaire-list");
+                      list.scrollTop = list.scrollHeight;
+                    }"""
+                )
+                page.wait_for_function(
+                    """() => {
+                      const list = document.querySelector("#akaire-list");
+                      const last = document.querySelector('[data-comment-id="c_19"]');
+                      if (!list || !last) return false;
+                      const listRect = list.getBoundingClientRect();
+                      const lastRect = last.getBoundingClientRect();
+                      return lastRect.top >= listRect.top - 1 && lastRect.bottom <= listRect.bottom + 1;
+                    }"""
+                )
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_34_resolved_comments_do_not_keep_display_numbers(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "resolved_numbering.html"
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Resolved numbering fixture</title>
+  <style>
+    body { font-family: sans-serif; min-height: 720px; padding: 48px; }
+    .target { display: block; width: 240px; margin: 0 0 72px; padding: 18px; border: 1px solid #777; }
+  </style>
+</head>
+<body>
+  <main>
+    <p id="target-resolved" class="target">Resolved target</p>
+    <p id="target-open-a" class="target">Open target A</p>
+    <p id="target-open-b" class="target">Open target B</p>
+  </main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("resolved_numbering.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_resolved",
+                "route": "/",
+                "selector": "#target-resolved",
+                "selected_text": "Resolved target",
+                "body": "Already resolved",
+                "status": "resolved",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            },
+            {
+                "id": "c_open_a",
+                "route": "/",
+                "selector": "#target-open-a",
+                "selected_text": "Open target A",
+                "body": "Open comment A",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:01:00Z",
+                "updated_at": "2026-01-01T00:01:00Z",
+                "replies": [],
+            },
+            {
+                "id": "c_open_b",
+                "route": "/",
+                "selector": "#target-open-b",
+                "selected_text": "Open target B",
+                "body": "Open comment B",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:02:00Z",
+                "updated_at": "2026-01-01T00:02:00Z",
+                "replies": [],
+            },
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 700})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_function(
+                    """() => document.querySelectorAll(".akaire-card").length === 3 &&
+                      document.querySelectorAll(".akaire-element-badge").length === 2"""
+                )
+                initial = page.evaluate(
+                    """() => ({
+                      badges: Array.from(document.querySelectorAll(".akaire-element-badge")).map((badge) => badge.textContent.trim()),
+                      openA: document.querySelector('[data-comment-id="c_open_a"] .akaire-card-index').textContent.trim(),
+                      openB: document.querySelector('[data-comment-id="c_open_b"] .akaire-card-index').textContent.trim(),
+                      resolvedText: document.querySelector('[data-comment-id="c_resolved"] .akaire-card-index').textContent.trim(),
+                      resolvedHasSvg: !!document.querySelector('[data-comment-id="c_resolved"] .akaire-card-index.is-resolved svg')
+                    })"""
+                )
+                assert initial == {
+                    "badges": ["1", "2"],
+                    "openA": "1",
+                    "openB": "2",
+                    "resolvedText": "",
+                    "resolvedHasSvg": True,
+                }
+
+                page.locator('[data-comment-id="c_open_a"] [data-action="toggle"]').click()
+                page.wait_for_function(
+                    """() => {
+                      const badges = Array.from(document.querySelectorAll(".akaire-element-badge")).map((badge) => badge.textContent.trim());
+                      const openB = document.querySelector('[data-comment-id="c_open_b"] .akaire-card-index');
+                      const openAResolved = document.querySelector('[data-comment-id="c_open_a"] .akaire-card-index.is-resolved svg');
+                      return badges.length === 1 && badges[0] === "1" && openB &&
+                        openB.textContent.trim() === "1" && !!openAResolved;
+                    }"""
+                )
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_35_quote_click_expands_without_scrolling_to_target(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "quote_expand.html"
+    long_selected_text = " ".join([f"selected text segment {idx}" for idx in range(80)])
+    html_path.write_text(
+        f"""<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Quote expand fixture</title>
+  <style>
+    body {{ font-family: sans-serif; min-height: 2200px; padding: 32px; }}
+    #spacer {{ height: 1500px; }}
+    #long-target {{ width: 260px; padding: 20px; border: 1px solid #777; }}
+  </style>
+</head>
+<body>
+  <main>
+    <div id="spacer"></div>
+    <p id="long-target">{long_selected_text}</p>
+  </main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("quote_expand.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_long",
+                "route": "/",
+                "selector": "#long-target",
+                "selected_text": long_selected_text,
+                "body": "The body remains fully visible.",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 700})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_function(
+                    """() => {
+                      const quote = document.querySelector('[data-comment-id="c_long"] .akaire-quote');
+                      const toggle = document.querySelector('[data-comment-id="c_long"] .akaire-quote-toggle');
+                      return quote && toggle && quote.classList.contains("is-expandable") && !toggle.hidden;
+                    }"""
+                )
+                page.evaluate("window.scrollTo(0, 0)")
+                initial = page.evaluate(
+                    """() => {
+                      const quote = document.querySelector('[data-comment-id="c_long"] .akaire-quote');
+                      return {
+                        clientHeight: quote.clientHeight,
+                        scrollHeight: quote.scrollHeight,
+                        expanded: quote.classList.contains("is-expanded"),
+                        scrollY: window.scrollY
+                      };
+                    }"""
+                )
+                assert initial["clientHeight"] < initial["scrollHeight"]
+                assert initial["expanded"] is False
+                assert initial["scrollY"] == 0
+
+                page.locator('[data-comment-id="c_long"] .akaire-quote').click()
+                page.wait_for_function(
+                    """() => {
+                      const quote = document.querySelector('[data-comment-id="c_long"] .akaire-quote');
+                      return quote && quote.classList.contains("is-expanded") &&
+                        quote.clientHeight >= quote.scrollHeight - 1;
+                    }"""
+                )
+                page.wait_for_timeout(300)
+                after = page.evaluate(
+                    """() => {
+                      const quote = document.querySelector('[data-comment-id="c_long"] .akaire-quote');
+                      const toggle = document.querySelector('[data-comment-id="c_long"] .akaire-quote-toggle');
+                      return {
+                        clientHeight: quote.clientHeight,
+                        scrollHeight: quote.scrollHeight,
+                        expanded: quote.classList.contains("is-expanded"),
+                        toggleText: toggle.textContent.trim(),
+                        scrollY: window.scrollY
+                      };
+                    }"""
+                )
+                assert after["expanded"] is True
+                assert after["clientHeight"] > initial["clientHeight"]
+                assert after["clientHeight"] >= after["scrollHeight"] - 1
+                assert after["toggleText"] == "折りたたむ"
+                assert after["scrollY"] < 20
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_36_badge_tracks_target_inside_internal_scroll_container(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "internal_scroll.html"
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Internal scroll fixture</title>
+  <style>
+    body { font-family: sans-serif; margin: 0; min-height: 700px; padding: 40px; }
+    #scroller { width: 320px; height: 200px; overflow: auto; border: 1px solid #555; }
+    #lead { height: 130px; }
+    #target { width: 180px; height: 36px; margin: 0; padding: 8px; border: 1px solid #777; box-sizing: border-box; }
+    #tail { height: 300px; }
+  </style>
+</head>
+<body>
+  <main>
+    <div id="scroller">
+      <div id="lead"></div>
+      <div id="target">Scrollable target</div>
+      <div id="tail"></div>
+    </div>
+  </main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("internal_scroll.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_scroll",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Scrollable target",
+                "body": "Track internal scroll",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 600})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_function(
+                    """() => {
+                      const badge = document.querySelector(".akaire-element-badge");
+                      const target = document.querySelector("#target");
+                      if (!badge || !target) return false;
+                      const a = badge.getBoundingClientRect();
+                      const b = target.getBoundingClientRect();
+                      return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+                    }"""
+                )
+                initial = page.evaluate(
+                    """() => {
+                      const badge = document.querySelector(".akaire-element-badge").getBoundingClientRect();
+                      const target = document.querySelector("#target").getBoundingClientRect();
+                      return {
+                        scrollTop: document.querySelector("#scroller").scrollTop,
+                        badgeTop: badge.top,
+                        targetTop: target.top
+                      };
+                    }"""
+                )
+
+                page.evaluate(
+                    """() => {
+                      document.querySelector("#scroller").scrollTop += 100;
+                    }"""
+                )
+                page.wait_for_function(
+                    """() => {
+                      const scroller = document.querySelector("#scroller");
+                      const badge = document.querySelector(".akaire-element-badge");
+                      const target = document.querySelector("#target");
+                      if (!scroller || scroller.scrollTop < 100 || !badge || !target) return false;
+                      const a = badge.getBoundingClientRect();
+                      const b = target.getBoundingClientRect();
+                      return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+                    }"""
+                )
+                after = page.evaluate(
+                    """() => {
+                      const badge = document.querySelector(".akaire-element-badge").getBoundingClientRect();
+                      const target = document.querySelector("#target").getBoundingClientRect();
+                      return {
+                        scrollTop: document.querySelector("#scroller").scrollTop,
+                        badgeTop: badge.top,
+                        targetTop: target.top
+                      };
+                    }"""
+                )
+                assert initial["scrollTop"] == 0
+                assert after["scrollTop"] >= 100
+                assert after["targetTop"] < initial["targetTop"] - 80
+                assert abs((after["badgeTop"] - after["targetTop"]) + 8) <= 2
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_37_badge_uses_overlay_coordinate_space_with_positioned_body(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "positioned_body.html"
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Positioned body fixture</title>
+  <style>
+    body { position: relative; margin: 40px; font-family: sans-serif; min-height: 600px; }
+    #target { width: 24px; height: 24px; margin: 0; padding: 0; border: 1px solid #777; box-sizing: border-box; line-height: 22px; }
+  </style>
+</head>
+<body>
+  <main>
+    <div id="target">A</div>
+  </main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("positioned_body.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_positioned",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "A",
+                "body": "Body offset should not move the badge",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 600})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector(".akaire-element-badge")
+                result = page.evaluate(
+                    """() => {
+                      const badge = document.querySelector(".akaire-element-badge").getBoundingClientRect();
+                      const target = document.querySelector("#target").getBoundingClientRect();
+                      const overlaps = !(badge.right <= target.left || badge.left >= target.right ||
+                        badge.bottom <= target.top || badge.top >= target.bottom);
+                      return {
+                        overlaps,
+                        dx: badge.left - target.left,
+                        dy: badge.top - target.top
+                      };
+                    }"""
+                )
+                assert result["overlaps"] is True
+                assert abs(result["dx"] + 8) <= 2
+                assert abs(result["dy"] + 8) <= 2
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_38_badge_rerenders_after_transition_layout_shift(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "transition_shift.html"
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Transition layout shift fixture</title>
+  <style>
+    body { font-family: sans-serif; margin: 0; min-height: 720px; padding: 56px; }
+    #spacer { height: 20px; transition: height 0.5s linear; }
+    #spacer.expanded { height: 180px; }
+    #target { width: 180px; margin-top: 12px; padding: 10px; border: 1px solid #777; }
+  </style>
+</head>
+<body>
+  <main>
+    <div id="spacer"></div>
+    <div id="target">Shifted target</div>
+  </main>
+  <script>
+    window.expandSpacer = function () {
+      document.getElementById("spacer").classList.add("expanded");
+    };
+  </script>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("transition_shift.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_shift",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Shifted target",
+                "body": "Track transition layout shift",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 620})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_function(
+                    """() => {
+                      const badge = document.querySelector(".akaire-element-badge");
+                      const target = document.querySelector("#target");
+                      if (!badge || !target) return false;
+                      const a = badge.getBoundingClientRect();
+                      const b = target.getBoundingClientRect();
+                      return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+                    }"""
+                )
+                initial = page.evaluate(
+                    """() => document.querySelector("#target").getBoundingClientRect().top"""
+                )
+
+                page.evaluate("window.expandSpacer()")
+                page.wait_for_function(
+                    """() => {
+                      const spacer = document.querySelector("#spacer");
+                      const badge = document.querySelector(".akaire-element-badge");
+                      const target = document.querySelector("#target");
+                      if (!spacer || !badge || !target || parseFloat(getComputedStyle(spacer).height) < 170) return false;
+                      const a = badge.getBoundingClientRect();
+                      const b = target.getBoundingClientRect();
+                      return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+                    }""",
+                    timeout=3000,
+                )
+                after = page.evaluate(
+                    """() => {
+                      const badge = document.querySelector(".akaire-element-badge").getBoundingClientRect();
+                      const target = document.querySelector("#target").getBoundingClientRect();
+                      return {
+                        badgeTop: badge.top,
+                        targetTop: target.top
+                      };
+                    }"""
+                )
+                assert after["targetTop"] > initial + 140
+                assert abs((after["badgeTop"] - after["targetTop"]) + 8) <= 2
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+@pytest.fixture()
+def api_echo_server():
+    class ApiEchoHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def _respond(self, body: bytes, status: int = 200):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/api/echo":
+                self._respond(b'{"upstream": "echo-get"}')
+            else:
+                self._respond(b'{"error": "not found"}', 404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            payload = self.rfile.read(length) if length else b"null"
+            if self.path == "/api/echo":
+                self._respond(b'{"upstream": "echo-post", "echo": ' + payload + b"}")
+            else:
+                self._respond(b'{"error": "not found"}', 404)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("X-Upstream-Options", "1")
+            self.end_headers()
+
+    port = free_port()
+    server = ThreadingHTTPServer(("127.0.0.1", port), ApiEchoHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield port
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def options_request(port: int, path: str) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("OPTIONS", path, headers={"Host": f"127.0.0.1:{port}"})
+    response = conn.getresponse()
+    data = response.read()
+    headers = {k.lower(): v for k, v in response.getheaders()}
+    status = response.status
+    conn.close()
+    return status, headers, data
+
+
+def test_39_concurrent_http_and_cli_writes_preserve_all_comments(tmp_path: Path):
+    html_path = tmp_path / "concurrent.html"
+    html_path.write_text(
+        "<!doctype html><html><body><p id='target'>Target copy</p></body></html>",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("concurrent.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_base",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Target copy",
+                "body": "base comment",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc, port, _html, _fb = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        n = 15
+        errors: list[str] = []
+
+        def add_comment(i: int) -> None:
+            try:
+                status, body = post_json(
+                    port,
+                    REVIEW_PREFIX + "/api/comments",
+                    {"selector": f"#target-{i}", "body": f"http comment {i}", "route": "/"},
+                )
+                if status != 201:
+                    errors.append(f"POST {i} -> {status}: {body!r}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"POST {i} raised {exc}")
+
+        cli_procs = [
+            subprocess.Popen(
+                [sys.executable, str(SCRIPT), "reply", str(feedback), "c_base", f"cli reply {i}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for i in range(n)
+        ]
+        threads = [threading.Thread(target=add_comment, args=(i,)) for i in range(n)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        for cli in cli_procs:
+            _out, err = cli.communicate(timeout=60)
+            assert cli.returncode == 0, err
+        assert not errors, errors
+
+        data = json.loads(feedback.read_text(encoding="utf-8"))
+        bodies = {comment["body"] for comment in data["comments"]}
+        missing_comments = {f"http comment {i}" for i in range(n)} - bodies
+        assert not missing_comments, f"lost comments: {sorted(missing_comments)}"
+        base = next(comment for comment in data["comments"] if comment["id"] == "c_base")
+        reply_bodies = {reply["body"] for reply in base["replies"]}
+        missing_replies = {f"cli reply {i}" for i in range(n)} - reply_bodies
+        assert not missing_replies, f"lost replies: {sorted(missing_replies)}"
+    finally:
+        stop_proc(proc)
+
+
+def test_40_proxy_forwards_api_paths_to_upstream(tmp_path: Path, api_echo_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{api_echo_server}")
+    try:
+        status, _headers, body = get(port, "/api/echo")
+        assert status == 200
+        assert b"echo-get" in body
+
+        status, body = post_json(port, "/api/echo", {"value": 7}, origin=None)
+        assert status == 200
+        assert b"echo-post" in body
+        assert b'"value": 7' in body or b'"value":7' in body
+
+        status, body = post_json(port, "/api/echo", {"value": 8})
+        assert status == 200
+        assert b"echo-post" in body
+
+        status, _headers, body = get(port, REVIEW_PREFIX + "/api/comments")
+        assert status == 200
+        assert json.loads(body.decode("utf-8")) == []
+    finally:
+        stop_proc(proc)
+
+
+def test_41_proxy_forwards_options_to_upstream(tmp_path: Path, api_echo_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{api_echo_server}")
+    try:
+        status, headers, _body = options_request(port, "/api/echo")
+        assert status == 204
+        assert headers.get("x-upstream-options") == "1"
+
+        status, headers, _body = options_request(port, REVIEW_PREFIX + "/api/comments")
+        assert status == 204
+        assert "x-upstream-options" not in headers
+        assert "OPTIONS" in headers.get("allow", "")
+    finally:
+        stop_proc(proc)
+
+
+def test_42_mcp_watch_returns_pre_watch_user_comment_immediately(tmp_path: Path):
+    feedback = tmp_path / "watch_entry.feedback.json"
+    write_feedback(feedback, [])
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "mcp", str(feedback)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        mcp_request(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        write_feedback(
+            feedback,
+            [
+                {
+                    "id": "c_pre",
+                    "route": "/",
+                    "selector": "#target",
+                    "selected_text": "Target",
+                    "body": "Comment arriving before watch",
+                    "status": "open",
+                    "author": "user",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "replies": [],
+                }
+            ],
+        )
+        started = time.time()
+        response = mcp_request(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "watch_comments", "arguments": {"timeout_seconds": 3}},
+            },
+        )
+        elapsed = time.time() - started
+        payload = mcp_tool_payload(response)
+        assert not payload.get("timeout")
+        assert payload["count"] == 1
+        assert payload["events"][0]["type"] == "comment"
+        assert payload["events"][0]["comment"]["id"] == "c_pre"
+        assert elapsed < 2.0, f"watch did not return immediately: {elapsed:.2f}s"
+    finally:
+        stop_proc(proc)
+
+
+def test_43_sidebar_auto_updates_after_cli_reply_without_reload(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "poll.html"
+    html_path.write_text(
+        "<!doctype html><html><head><meta charset='utf-8'><title>poll</title></head>"
+        "<body><main><p id='target'>Target copy</p></main></body></html>",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("poll.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c1",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Target copy",
+                "body": "please fix",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc, port, _html, _fb = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector('.akaire-card[data-comment-id="c1"]')
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "reply", str(feedback), "c1", "fixed via cli"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert result.returncode == 0, result.stderr
+                page.wait_for_function(
+                    """() => Array.from(
+                          document.querySelectorAll('.akaire-card[data-comment-id="c1"] .akaire-reply-body')
+                        ).some(el => el.textContent.includes("fixed via cli"))""",
+                    timeout=10000,
+                )
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_44_poll_rerender_preserves_reply_draft_and_focus(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "draft.html"
+    html_path.write_text(
+        "<!doctype html><html><head><meta charset='utf-8'><title>draft</title></head>"
+        "<body><main><p id='target'>Target copy</p><p id='other'>Other copy</p></main></body></html>",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("draft.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c1",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Target copy",
+                "body": "first comment",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            },
+            {
+                "id": "c2",
+                "route": "/",
+                "selector": "#other",
+                "selected_text": "Other copy",
+                "body": "second comment",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:01:00Z",
+                "updated_at": "2026-01-01T00:01:00Z",
+                "replies": [],
+            },
+        ],
+    )
+    proc, port, _html, _fb = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector('.akaire-card[data-comment-id="c1"]')
+                page.click('button[data-action="reply"][data-id="c1"]')
+                textarea_selector = (
+                    '.akaire-inline-form[data-inline-mode="reply"][data-id="c1"] .akaire-inline-input'
+                )
+                page.wait_for_selector(textarea_selector)
+                page.fill(textarea_selector, "draft while polling")
+
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "reply", str(feedback), "c2", "external reply"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert result.returncode == 0, result.stderr
+                page.wait_for_function(
+                    """() => Array.from(
+                          document.querySelectorAll('.akaire-card[data-comment-id="c2"] .akaire-reply-body')
+                        ).some(el => el.textContent.includes("external reply"))""",
+                    timeout=10000,
+                )
+                state = page.evaluate(
+                    """(sel) => {
+                      const ta = document.querySelector(sel);
+                      return {
+                        exists: !!ta,
+                        value: ta ? ta.value : "",
+                        focused: ta ? document.activeElement === ta : false
+                      };
+                    }""",
+                    textarea_selector,
+                )
+                assert state["exists"], "reply form disappeared after poll rerender"
+                assert state["value"] == "draft while polling"
+                assert state["focused"], "textarea lost focus after poll rerender"
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_45_proxy_forwards_put_body_and_head_to_upstream(tmp_path: Path, target_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_server}")
+    try:
+        payload = b'{"name": "updated"}'
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "PUT",
+            "/item/1",
+            body=payload,
+            headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        data = response.read()
+        conn.close()
+        assert response.status == 200
+        assert json.loads(data) == {"received": len(payload)}
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("HEAD", "/", headers={"Host": f"127.0.0.1:{port}"})
+        response = conn.getresponse()
+        data = response.read()
+        headers = {k.lower(): v for k, v in response.getheaders()}
+        conn.close()
+        expected_body = b"<!doctype html><html><body><h1>Proxy Target</h1></body></html>"
+        assert response.status == 200
+        assert data == b""
+        assert headers["content-length"] == str(len(expected_body))
+    finally:
+        stop_proc(proc)
+
+
+def test_46_put_is_rejected_outside_proxy_forwarding(tmp_path: Path, target_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_server}")
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "PUT",
+            REVIEW_PREFIX + "/api/comments/c1",
+            body=b"{}",
+            headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        response.read()
+        conn.close()
+        assert response.status == 405
+    finally:
+        stop_proc(proc)
+
+    proc, port, _html, _feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("PUT", "/", body=b"x", headers={"Host": f"127.0.0.1:{port}"})
+        response = conn.getresponse()
+        response.read()
+        conn.close()
+        assert response.status == 405
+    finally:
+        stop_proc(proc)
+
+
+@pytest.fixture()
+def byte_count_server():
+    class ByteCountHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            received = 0
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                received += len(chunk)
+                remaining -= len(chunk)
+            body = str(received).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    port = free_port()
+    server = ThreadingHTTPServer(("127.0.0.1", port), ByteCountHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield port
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def post_large_body_tolerating_early_close(
+    port: int, path: str, headers: dict[str, str], body: bytes
+) -> int:
+    # The server may reject and close the connection (413) before the client
+    # finishes writing an oversized body; a plain http.client send would raise
+    # BrokenPipeError before we ever see the status line, so send/read manually.
+    sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    request_line = f"POST {path} HTTP/1.1\r\n"
+    header_lines = "".join(f"{key}: {value}\r\n" for key, value in headers.items())
+    sock.sendall((request_line + header_lines + "\r\n").encode())
+    try:
+        sock.sendall(body)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    sock.settimeout(5)
+    response = b""
+    try:
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            response += chunk
+    except OSError:
+        pass
+    sock.close()
+    first_line = response.split(b"\r\n", 1)[0]
+    return int(first_line.split(b" ")[1])
+
+
+def test_47_proxy_forwards_2mb_post_body_without_1mb_cap(tmp_path: Path, byte_count_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{byte_count_server}")
+    try:
+        payload = b"x" * (2 * 1024 * 1024)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        conn.request(
+            "POST",
+            "/upload",
+            body=payload,
+            headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/octet-stream"},
+        )
+        response = conn.getresponse()
+        data = response.read()
+        conn.close()
+        assert response.status == 200
+        assert data == str(len(payload)).encode()
+
+        oversized_json = json.dumps(
+            {"selector": "#target", "body": "y" * (2 * 1024 * 1024), "selected_text": "Target"}
+        ).encode()
+        status = post_large_body_tolerating_early_close(
+            port,
+            REVIEW_PREFIX + "/api/comments",
+            {
+                "Host": f"127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{port}",
+                "Content-Length": str(len(oversized_json)),
+            },
+            oversized_json,
+        )
+        assert status == 413
+    finally:
+        stop_proc(proc)
+
+
+def test_48_proxy_leaves_other_origin_location_unchanged(tmp_path: Path, target_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_server}")
+    try:
+        status, headers, _body = get(port, "/redirect-external")
+        assert status == 302
+        assert headers["location"] == "https://example.com/elsewhere"
+    finally:
+        stop_proc(proc)
+
+
+def test_49_proxy_leaves_relative_location_unchanged(tmp_path: Path, target_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_server}")
+    try:
+        status, headers, _body = get(port, "/redirect-relative")
+        assert status == 302
+        assert headers["location"] == "/next"
+    finally:
+        stop_proc(proc)
+
+
+def test_50_proxy_strips_secure_and_domain_from_set_cookie(tmp_path: Path, target_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_server}")
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/set-cookie", headers={"Host": f"127.0.0.1:{port}"})
+        response = conn.getresponse()
+        response.read()
+        cookies = response.msg.get_all("Set-Cookie")
+        conn.close()
+        assert cookies is not None
+        assert len(cookies) == 2
+        session_cookie = next(c for c in cookies if c.startswith("session="))
+        plain_cookie = next(c for c in cookies if c.startswith("plain="))
+        assert "Secure" not in session_cookie
+        assert "Domain" not in session_cookie
+        assert "SameSite=Lax" in session_cookie
+        assert "HttpOnly" in session_cookie
+        assert "Path=/" in session_cookie
+        assert plain_cookie == "plain=value; Path=/"
+    finally:
+        stop_proc(proc)
+
+
+def test_51_proxy_websocket_wraps_tls_for_https_target_only(monkeypatch):
+    namespace = load_script_globals()
+    ProxyTarget = namespace["ProxyTarget"]
+    SecureHandler = namespace["SecureHandler"]
+
+    class FakeSocket:
+        def __init__(self):
+            self.sent: list[bytes] = []
+
+        def sendall(self, data: bytes) -> None:
+            self.sent.append(data)
+
+        def recv(self, _n: int) -> bytes:
+            return b""
+
+        def shutdown(self, _how: int) -> None:
+            return
+
+        def close(self) -> None:
+            return
+
+    def make_target(scheme: str):
+        target = ProxyTarget.__new__(ProxyTarget)
+        target.scheme = scheme
+        target.hostname = "upstream.example.test"
+        target.pinned_ip = "127.0.0.1"
+        target.port = 443 if scheme == "https" else 80
+        target.host_header = "upstream.example.test"
+        return target
+
+    def make_handler(target):
+        handler = SecureHandler.__new__(SecureHandler)
+        handler.proxy_target = target
+        handler.headers = {}
+        handler.command = "GET"
+        handler.path = "/ws"
+        handler.connection = FakeSocket()
+        return handler
+
+    create_default_context_calls = []
+
+    class FakeSSLContext:
+        def __init__(self):
+            self.wrap_calls: list[str] = []
+
+        def wrap_socket(self, sock, server_hostname=None):
+            self.wrap_calls.append(server_hostname)
+            return sock
+
+    fake_context = FakeSSLContext()
+
+    def fake_create_default_context():
+        create_default_context_calls.append(True)
+        return fake_context
+
+    monkeypatch.setattr(namespace["socket"], "create_connection", lambda *a, **k: FakeSocket())
+    monkeypatch.setattr(namespace["ssl"], "create_default_context", fake_create_default_context)
+
+    make_handler(make_target("https")).proxy_websocket()
+    assert create_default_context_calls == [True]
+    assert fake_context.wrap_calls == ["upstream.example.test"]
+
+    create_default_context_calls.clear()
+    fake_context.wrap_calls.clear()
+
+    make_handler(make_target("http")).proxy_websocket()
+    assert create_default_context_calls == []
+    assert fake_context.wrap_calls == []
+
+
+def _sse_chunk(data: bytes) -> bytes:
+    return format(len(data), "x").encode() + b"\r\n" + data + b"\r\n"
+
+
+@pytest.fixture()
+def sse_upstream():
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    def serve():
+        try:
+            conn, _addr = listener.accept()
+        except OSError:
+            return
+        try:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                data = conn.recv(4096)
+                if not data:
+                    return
+                buf += data
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/event-stream\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            for i in range(3):
+                time.sleep(1.0)
+                conn.sendall(_sse_chunk(f"data: {i}\n\n".encode()))
+            conn.sendall(b"0\r\n\r\n")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield port
+    finally:
+        listener.close()
+
+
+def test_52_proxy_streams_sse_chunks_without_buffering(tmp_path: Path, sse_upstream: int):
+    proc, port, _feedback = start_proxy(
+        tmp_path, f"http://127.0.0.1:{sse_upstream}", ready_path=REVIEW_PREFIX + "/api/comments"
+    )
+    try:
+        client = socket.create_connection(("127.0.0.1", port), timeout=10)
+        client.sendall(
+            f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode()
+        )
+        start = time.time()
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            data = client.recv(4096)
+            if not data:
+                break
+            buf += data
+        header_end = buf.index(b"\r\n\r\n") + 4
+        body_so_far = buf[header_end:]
+        first_chunk_time = time.time() - start if body_so_far else None
+        while True:
+            data = client.recv(4096)
+            if not data:
+                break
+            if first_chunk_time is None:
+                first_chunk_time = time.time() - start
+            body_so_far += data
+        total_time = time.time() - start
+        client.close()
+
+        assert first_chunk_time is not None, "no body arrived at all"
+        assert first_chunk_time < 1.5, f"first chunk arrived too late: {first_chunk_time:.2f}s"
+        assert total_time >= 2.5, f"stream finished too fast, may be buffered: {total_time:.2f}s"
+        assert b"data: 0" in body_so_far
+        assert b"data: 1" in body_so_far
+        assert b"data: 2" in body_so_far
+    finally:
+        stop_proc(proc)
+
+
+@pytest.fixture()
+def large_binary_server():
+    block = b"akaire-stream-test-0123456789-"
+    size = 5 * 1024 * 1024
+    payload = (block * (size // len(block) + 1))[:size]
+
+    class LargeBinaryHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    port = free_port()
+    server = ThreadingHTTPServer(("127.0.0.1", port), LargeBinaryHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield port, payload
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_53_proxy_streams_large_binary_response_completely(tmp_path: Path, large_binary_server):
+    target_port, payload = large_binary_server
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_port}")
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        conn.request("GET", "/blob", headers={"Host": f"127.0.0.1:{port}"})
+        response = conn.getresponse()
+        data = response.read()
+        conn.close()
+        assert response.status == 200
+        assert len(data) == len(payload)
+        assert data == payload
+    finally:
+        stop_proc(proc)
+
+
+def test_54_serve_denies_dotfiles_and_secret_extensions(tmp_path: Path):
+    (tmp_path / ".env").write_text("SECRET_TOKEN=abc123\n", encoding="utf-8")
+    (tmp_path / "secret.pem").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    (tmp_path / "style.css").write_text("body { color: #111; }\n", encoding="utf-8")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    proc, port, _html, _feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        for path in ["/.env", "/secret.pem", "/.git/config"]:
+            status, _headers, body = get(port, path)
+            assert status == 404, f"{path} -> {status}"
+            assert b"SECRET_TOKEN" not in body
+            assert b"PRIVATE KEY" not in body
+
+        status, headers, body = get(port, "/style.css")
+        assert status == 200
+        assert "text/css" in headers["content-type"]
+        assert b"color: #111" in body
+    finally:
+        stop_proc(proc)
+
+
+def test_55_csp_default_src_fallback_adds_nonced_script_and_style():
+    namespace = load_script_globals()
+    patch_csp_value = namespace["patch_csp_value"]
+
+    patched, ok = patch_csp_value("default-src 'self'", "TESTNONCE")
+    assert ok is True
+    assert "script-src 'self' 'nonce-TESTNONCE'" in patched
+    assert "style-src 'self' 'nonce-TESTNONCE'" in patched
+    assert patched.startswith("default-src 'self'")
+
+    patched, ok = patch_csp_value("default-src 'none'", "TESTNONCE")
+    assert ok is True
+    assert "script-src 'nonce-TESTNONCE'" in patched
+    assert "style-src 'nonce-TESTNONCE'" in patched
+    assert patched.count("'none'") == 1
+
+    patched, ok = patch_csp_value("img-src 'self'", "TESTNONCE")
+    assert ok is True
+    assert patched == "img-src 'self'"
+
+    permissive = "default-src 'self' 'unsafe-inline'"
+    patched, ok = patch_csp_value(permissive, "TESTNONCE")
+    assert ok is True
+    assert patched == permissive
+
+
+def test_56_auto_shutdown_state_uses_monotonic_clock():
+    namespace = load_script_globals()
+    state = namespace["AutoShutdownState"](enabled=True)
+    state.touch("tab1")
+    for value in [state.started, state.tabs["tab1"]]:
+        assert abs(value - time.monotonic()) < 60, "timestamps must come from time.monotonic()"
+        assert abs(value - time.time()) > 1e6, "timestamps must not come from the wall clock"
+
+
+def test_57_auto_shutdown_when_no_session_ever_starts(tmp_path: Path):
+    env_extra = {
+        "HTML_REVIEW_IDLE_TIMEOUT_SECONDS": "2",
+        "HTML_REVIEW_HEARTBEAT_SWEEP_SECONDS": "0.5",
+    }
+    proc, _port, _html, _feedback = start_review_server(tmp_path, env_extra=env_extra)
+    proc.wait(timeout=15)
+    assert proc.returncode == 0
+    assert "no browser session started" in read_stderr(proc)
+
+    keep = tmp_path / "keep"
+    keep.mkdir()
+    proc, _port, _html, _feedback = start_review_server(keep, "--no-auto-shutdown", env_extra=env_extra)
+    try:
+        time.sleep(4)
+        assert proc.poll() is None
+    finally:
+        stop_proc(proc)
+
+
+def test_58_mcp_ping_and_read_respond_while_watch_is_pending(tmp_path: Path):
+    feedback = tmp_path / "watch_parallel.feedback.json"
+    write_feedback(feedback, [])
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "mcp", str(feedback)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        mcp_request(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert proc.stdin is not None and proc.stdout is not None
+        requests = [
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "watch_comments", "arguments": {"timeout_seconds": 5}},
+            },
+            {"jsonrpc": "2.0", "id": 11, "method": "ping", "params": {}},
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "read_comments", "arguments": {"status": "all"}},
+            },
+        ]
+        started = time.time()
+        for request in requests:
+            proc.stdin.write(json.dumps(request) + "\n")
+        proc.stdin.flush()
+
+        first = json.loads(proc.stdout.readline())
+        second = json.loads(proc.stdout.readline())
+        elapsed_others = time.time() - started
+        assert {first["id"], second["id"]} == {11, 12}, "ping/read must not wait for the watch"
+        assert elapsed_others < 3.0, f"responses blocked behind watch: {elapsed_others:.2f}s"
+
+        third = json.loads(proc.stdout.readline())
+        elapsed_watch = time.time() - started
+        assert third["id"] == 10
+        payload = json.loads(third["result"]["content"][0]["text"])
+        assert payload["timeout"] is True
+        assert elapsed_watch >= 4.0, f"watch returned too early: {elapsed_watch:.2f}s"
+    finally:
+        stop_proc(proc)
+
+
+@pytest.fixture()
+def shift_jis_server():
+    html = (
+        "<!doctype html><html><head>"
+        '<meta charset="shift_jis">'
+        '<meta http-equiv="Content-Type" content="text/html; charset=shift_jis">'
+        "<title>日本語</title></head>"
+        "<body><h1>日本語のページ</h1></body></html>"
+    )
+    body = html.encode("shift_jis")
+
+    class ShiftJisHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=shift_jis")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    port = free_port()
+    server = ThreadingHTTPServer(("127.0.0.1", port), ShiftJisHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield port
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_59_proxy_rewrites_charset_for_non_utf8_injected_html(tmp_path: Path, shift_jis_server: int):
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{shift_jis_server}")
+    try:
+        status, headers, body = get(port)
+        assert status == 200
+        assert "charset=utf-8" in headers["content-type"].lower()
+        assert "shift_jis" not in headers["content-type"].lower()
+        text = body.decode("utf-8")
+        assert "日本語のページ" in text
+        assert "akaire-script" in text
+        assert 'charset="utf-8"' in text
+        assert "shift_jis" not in text
+    finally:
+        stop_proc(proc)
+
+
+@pytest.fixture()
+def forced_gzip_server():
+    html = b"<!doctype html><html><body><h1>Compressed Page</h1></body></html>"
+    body = gzip.compress(html)
+
+    class ForcedGzipHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    port = free_port()
+    server = ThreadingHTTPServer(("127.0.0.1", port), ForcedGzipHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield port, html
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_60_proxy_warns_once_when_upstream_forces_gzip_html(tmp_path: Path, forced_gzip_server):
+    target_port, original_html = forced_gzip_server
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_port}")
+    try:
+        for _ in range(2):
+            status, headers, body = get(port)
+            assert status == 200
+            assert headers.get("content-encoding") == "gzip"
+            assert gzip.decompress(body) == original_html
+            assert b"akaire-script" not in gzip.decompress(body)
+    finally:
+        stop_proc(proc)
+    stderr = read_stderr(proc)
+    assert stderr.count("cannot be injected into compressed responses") == 1
+
+
+def test_61_route_match_ignores_hash_and_query_order(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "route_norm.html"
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Route normalization fixture</title>
+</head>
+<body>
+  <main>
+    <p id="target" style="display:block;width:220px;padding:20px;border:1px solid #999;">Target copy</p>
+  </main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("route_norm.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_query",
+                "route": "/page?b=2&a=1",
+                "selector": "#target",
+                "selected_text": "Target copy",
+                "body": "query order comment",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 700})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector("#akaire-panel")
+                page.wait_for_function(
+                    """() => document.querySelectorAll(".akaire-element-badge").length === 0"""
+                )
+                page.evaluate(
+                    """() => {
+                      history.pushState({}, "", "/page?a=1&b=2#anchor");
+                      window.dispatchEvent(new PopStateEvent("popstate"));
+                    }"""
+                )
+                page.wait_for_function(
+                    """() => document.querySelectorAll(".akaire-element-badge").length === 1"""
+                )
+                page.evaluate(
+                    """() => {
+                      history.pushState({}, "", "/other");
+                      window.dispatchEvent(new PopStateEvent("popstate"));
+                    }"""
+                )
+                page.wait_for_function(
+                    """() => document.querySelectorAll(".akaire-element-badge").length === 0"""
+                )
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_62_multiple_badges_on_same_element_do_not_stack_at_same_x(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "badge_stack.html"
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Badge stack fixture</title>
+</head>
+<body>
+  <main>
+    <p id="target" style="display:block;width:260px;margin:80px;padding:24px;border:1px solid #999;">Target copy</p>
+  </main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("badge_stack.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_first",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Target copy",
+                "body": "first comment",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            },
+            {
+                "id": "c_second",
+                "route": "/",
+                "selector": "html-review-text:p:1b9gqfp",
+                "selected_text": "Target copy",
+                "body": "second comment",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:01:00Z",
+                "updated_at": "2026-01-01T00:01:00Z",
+                "replies": [],
+            },
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 700})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector("#akaire-panel")
+                page.wait_for_function(
+                    """() => document.querySelectorAll(".akaire-element-badge").length === 2"""
+                )
+                lefts = page.evaluate(
+                    """() => Array.from(document.querySelectorAll(".akaire-element-badge"))
+                      .map((badge) => badge.getBoundingClientRect().left)
+                      .sort((a, b) => a - b)"""
+                )
+                assert len(lefts) == 2
+                assert lefts[1] - lefts[0] >= 20, f"badges still stacked: {lefts}"
+                tops = page.evaluate(
+                    """() => Array.from(document.querySelectorAll(".akaire-element-badge"))
+                      .map((badge) => badge.getBoundingClientRect().top)"""
+                )
+                assert abs(tops[0] - tops[1]) < 1, f"badges should stay on one row: {tops}"
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_63_list_command_survives_non_dict_comment_entries(tmp_path: Path):
+    feedback = tmp_path / "broken.feedback.json"
+    write_feedback(
+        feedback,
+        [
+            "garbage",
+            None,
+            {
+                "id": "c_ok",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Target",
+                "body": "valid comment",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            },
+        ],
+    )
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "list", str(feedback)],
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Traceback" not in result.stderr
+    data = json.loads(result.stdout)
+    assert [comment["id"] for comment in data["comments"]] == ["c_ok"]

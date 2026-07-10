@@ -1,0 +1,120 @@
+English summary: akaire is a dependency-free local review loop for attaching browser-based sticky-note comments to static HTML reports or live development servers. AI coding agents can read and act on those comments through the CLI or the stdio MCP server, while all feedback stays in a local JSON file.
+
+# akaire（赤入れ）
+
+ローカルの HTML レポートや稼働中の dev サーバーに、ブラウザ上でクリックして付箋コメントを付け、AI エージェント（Claude Code など）がそれを読んで修正対応するためのレビューループツールです。
+
+## 特徴
+
+- Python 標準ライブラリだけで動く、依存ゼロの単一ファイル
+- 静的 HTML を配信する `serve` と、dev サーバーを透過する `proxy`
+- SPA 対応。要素に追従するバッジ、モーダル文脈、route 横断のコメント一覧
+- CLI と stdio MCP の両方で AI エージェントと連携
+- コメントをローカルの JSON ファイルに保存
+
+## インストール
+
+Python 3.9 以降を推奨します（3.7/3.8 でも構文上は動作しますが未検証です。CI は 3.12 で検証しています）。依存パッケージはありません。
+
+git clone してリンクを張る方法（更新が `git pull` だけで済むため推奨）:
+
+```sh
+git clone https://github.com/OWNER/akaire.git
+ln -s "$PWD/akaire/akaire" ~/.local/bin/akaire
+akaire --version
+```
+
+単一ファイルだけ取得する方法:
+
+```sh
+curl -o ~/.local/bin/akaire https://raw.githubusercontent.com/OWNER/akaire/main/akaire
+chmod +x ~/.local/bin/akaire
+akaire --version
+```
+
+macOS と Linux をサポートします。Windows はネイティブでは未検証です（コード上はファイルロックを `msvcrt` にフォールバックし、`0600` 権限は実質無効になります。シェバン実行ができないため `python akaire serve ...` のように起動してください）。Windows では WSL2 での利用を推奨します。
+
+## クイックスタート
+
+静的 HTML をレビューする場合:
+
+```sh
+akaire serve ./report.html --feedback-json ./report.feedback.json
+```
+
+稼働中の dev サーバーをレビューする場合:
+
+```sh
+akaire proxy http://127.0.0.1:3000 --feedback-json ./app.feedback.json
+```
+
+ブラウザで「+ コメント追加」を押し、対象要素をクリックして付箋コメントを保存します。保存先を明確にし、AI エージェントへ同じパスを渡せるよう、`--feedback-json` の指定を推奨します。
+
+## AI エージェント連携
+
+### CLI
+
+```sh
+akaire list ./report.feedback.json --status open
+akaire reply ./report.feedback.json c_abcd1234 "修正しました。確認してください。"
+akaire resolve ./report.feedback.json c_abcd1234
+akaire reopen ./report.feedback.json c_abcd1234
+akaire export ./report.feedback.json --status all
+```
+
+`list` はコメント一覧、`reply` は返信追加、`resolve` は解決、`reopen` は再オープン、`export` は Markdown 出力に使います。
+
+### MCP（stdio）
+
+Claude Code への登録例:
+
+```sh
+claude mcp add akaire -- /absolute/path/to/akaire mcp /absolute/path/to/report.feedback.json
+```
+
+利用できる主なツールは次のとおりです。
+
+- `read_comments`: コメントを読む
+- `reply_comment`: コメントへ返信する
+- `resolve_comment`: コメントを解決済みにする
+- `watch_comments`: 新しいユーザーコメントと返信を待つ
+
+`watch_comments` は待機中に発生した複数イベントをまとめて返します。timeout になった場合は、継続監視のため再度呼び出してください。
+
+## セキュリティモデル
+
+akaire は認証機構を持たないローカルツールで、トラストバウンダリは同一ホストです。
+
+- 既定では `127.0.0.1` に bind します。`--bind 0.0.0.0` を指定すると、同一ネットワーク上の利用者にコメントの読み書きを許し、`proxy` では上流にも到達できるようになるため、起動時に警告を表示します。
+- `proxy --allow-remote` はプライベートネットワークだけでなく、パブリックホストへの到達も許可します。
+- `serve` は対象 HTML の親ディレクトリ配下を配信します。dotfile を含むパスと、`.env`、`.pem`、`.key`、`.p12`、`.pfx` は 404 で遮断しますが、機密情報を含むディレクトリでの利用は推奨しません。
+- 自動終了に使う session API は、同一ホストの任意プロセスから呼び出せる設計です。
+- SSRF 対策として、上流ホストの DNS 解決結果を検証して IP をピン留めし、プロキシ自身はリダイレクトを追従しません。
+- XSS 対策として、コメントなどの表示には `textContent` を使用します。
+- CSRF 対策として、レビュー API の `POST`、`PATCH`、`DELETE` には `Origin` ヘッダーを必須とします。
+
+## 制約・非対応
+
+- iframe 内部の document にある要素にはコメントできません。
+- OS の信頼ストアで検証できない自己署名証明書を使う HTTPS 上流には接続できません。正規に検証できる証明書は利用できます。
+- Shadow DOM 内部の要素は選択できません。
+- `Accept-Encoding: identity` を無視して圧縮 HTML を返す上流にはレビュー UI を注入せず、stderr に警告します。
+- chunked リクエストボディには対応しません。リクエストボディには `Content-Length` が必要です。
+- 通常の HTTP 応答は HTTP/1.0 で、HTTP/1.1 keep-alive には対応しません。WebSocket は専用経路で中継します。
+- コメント本文の編集は `watch_comments` のイベント対象になりません。
+- テキスト入力中を除き、`]` キーをサイドバーの開閉に使用します。
+
+## 環境変数
+
+| 変数 | 用途 | 既定値 |
+| --- | --- | --- |
+| `AKAIRE_NO_BROWSER` | `1` の場合、起動時にブラウザを開かない | 未設定 |
+| `AKAIRE_SHUTDOWN_GRACE_SECONDS` | 最後の session 終了後に自動終了するまでの猶予秒数 | `10` |
+| `AKAIRE_IDLE_TIMEOUT_SECONDS` | session がない状態、または heartbeat が途絶えた状態のタイムアウト秒数 | `300` |
+| `AKAIRE_HEARTBEAT_SWEEP_SECONDS` | session の失効を確認する間隔（秒） | `15` |
+
+旧 `HTML_REVIEW_*` 変数も後方互換のため有効です。同じ項目の新旧両方を設定した場合は `AKAIRE_*` を優先します。
+
+## ライセンス
+
+[MIT License](./LICENSE)

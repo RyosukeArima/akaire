@@ -1,0 +1,4099 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import copy
+import html
+import http.client
+import ipaddress
+import json
+import mimetypes
+import os
+import re
+import secrets
+import socket
+import socketserver
+import ssl
+import string
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import webbrowser
+
+# fcntl is POSIX-only; on Windows fall back to msvcrt.locking, else run unlocked.
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+VERSION = "1.0.0"
+DEFAULT_PORT = 7777
+DEFAULT_BIND = "127.0.0.1"
+MAX_BODY_BYTES = 1024 * 1024
+ID_ALPHABET = string.ascii_lowercase + string.digits
+WATCH_POLL_SECONDS = 1.0
+AUTO_SHUTDOWN_GRACE_SECONDS = float(
+    os.environ.get("AKAIRE_SHUTDOWN_GRACE_SECONDS")
+    or os.environ.get("HTML_REVIEW_SHUTDOWN_GRACE_SECONDS")
+    or "10"
+)
+IDLE_TIMEOUT_SECONDS = float(
+    os.environ.get("AKAIRE_IDLE_TIMEOUT_SECONDS")
+    or os.environ.get("HTML_REVIEW_IDLE_TIMEOUT_SECONDS")
+    or "300"
+)
+HEARTBEAT_SWEEP_SECONDS = float(
+    os.environ.get("AKAIRE_HEARTBEAT_SWEEP_SECONDS")
+    or os.environ.get("HTML_REVIEW_HEARTBEAT_SWEEP_SECONDS")
+    or "15"
+)
+HOP_BY_HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    # Not true hop-by-hop headers, but BaseHTTPRequestHandler.send_response()
+    # already emits its own Server/Date; forwarding upstream's copies too
+    # would duplicate them in the response.
+    "server",
+    "date",
+}
+LOCAL_HOST_RE = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$", re.IGNORECASE)
+LOCAL_ORIGIN_RE = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$", re.IGNORECASE)
+STATE_CHANGING_METHODS = {"POST", "PATCH", "DELETE"}
+REVIEW_PATH_PREFIX = "/__akaire__"
+ORIGIN_REQUIRED_MESSAGE = (
+    "Origin header required for POST/PATCH/DELETE; browser UI requests include it automatically. "
+    "For curl or scripts, use the akaire CLI (reply/resolve/reopen) instead of the HTTP API."
+)
+
+
+CSS = r"""
+:root {
+  --akaire-panel-width: 360px;
+  --akaire-toggle-size: 42px;
+}
+
+body.akaire-active-body {
+  margin-right: var(--akaire-panel-width) !important;
+  transition: margin-right 180ms ease;
+}
+
+body.akaire-active-body.akaire-sidebar-collapsed {
+  margin-right: 0 !important;
+}
+
+#akaire-panel,
+#akaire-sidebar-toggle,
+#akaire-floating-button,
+#akaire-modal-backdrop,
+#akaire-overlay-layer,
+#akaire-csp-banner,
+.akaire-hover-target,
+.akaire-selected-target,
+.akaire-flash-target {
+  box-sizing: border-box;
+}
+
+#akaire-csp-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 2147483300;
+  padding: 10px 14px;
+  background: #b91c1c;
+  color: #ffffff;
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, .2);
+}
+
+#akaire-panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: var(--akaire-panel-width);
+  z-index: 2147483000;
+  background: #f8fafc;
+  color: #111827;
+  border-left: 1px solid #d1d5db;
+  box-shadow: -10px 0 24px rgba(15, 23, 42, 0.12);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  display: flex;
+  flex-direction: column;
+  transform: translateX(0);
+  transition: transform 180ms ease, box-shadow 180ms ease;
+  will-change: transform;
+}
+
+body.akaire-sidebar-collapsed #akaire-panel {
+  transform: translateX(100%);
+  box-shadow: none;
+}
+
+#akaire-panel * {
+  box-sizing: border-box;
+}
+
+.akaire-header {
+  flex: 0 0 auto;
+  padding: 14px 14px 12px;
+  border-bottom: 1px solid #e5e7eb;
+  background: #ffffff;
+}
+
+.akaire-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.akaire-title {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+.akaire-count {
+  min-width: 28px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #0f172a;
+  color: #ffffff;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.akaire-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
+.akaire-tab {
+  border: 1px solid #d1d5db;
+  background: #ffffff;
+  color: #334155;
+  border-radius: 6px;
+  padding: 7px 6px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.akaire-tab.is-active {
+  border-color: #2563eb;
+  color: #ffffff;
+  background: #2563eb;
+}
+
+#akaire-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.akaire-empty,
+.akaire-error {
+  padding: 18px 14px;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+  color: #64748b;
+  background: #ffffff;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.akaire-error {
+  border-color: #fca5a5;
+  color: #991b1b;
+  background: #fff7f7;
+}
+
+.akaire-card {
+  flex: 0 0 auto;
+  border: 1px solid #d8dee9;
+  border-radius: 8px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.akaire-card.is-focused {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+}
+
+.akaire-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid #eef2f7;
+}
+
+.akaire-card-index {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 800;
+  flex: 0 0 auto;
+}
+
+.akaire-card-index.is-resolved {
+  background: #e2e8f0;
+  color: #475569;
+}
+
+.akaire-card-index.is-resolved svg {
+  width: 15px;
+  height: 15px;
+  stroke: currentColor;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+
+.akaire-status {
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: .02em;
+}
+
+.akaire-status.open {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.akaire-status.resolved {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.akaire-card-body {
+  padding: 10px;
+}
+
+.akaire-selector {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 5px 6px;
+  border-radius: 5px;
+  background: #f1f5f9;
+  color: #334155;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.akaire-quote {
+  margin: 9px 0 8px;
+  padding: 7px 8px;
+  border-left: 3px solid #93c5fd;
+  color: #334155;
+  background: #f8fafc;
+  font-size: 12px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.akaire-quote.is-expandable {
+  cursor: pointer;
+}
+
+.akaire-quote.is-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+  -webkit-box-orient: initial;
+  overflow: visible;
+}
+
+.akaire-quote-toggle {
+  display: inline-flex;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  color: #2563eb;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.2;
+  padding: 0 0 6px;
+  cursor: pointer;
+}
+
+.akaire-quote-toggle[hidden] {
+  display: none;
+}
+
+.akaire-quote-toggle:hover {
+  color: #1d4ed8;
+  text-decoration: underline;
+}
+
+.akaire-body-text {
+  color: #111827;
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.akaire-meta {
+  margin-top: 8px;
+  color: #64748b;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.akaire-route {
+  display: block;
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 3px 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  background: #dbeafe;
+  color: #1d4ed8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.akaire-route.is-off-route {
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #64748b;
+}
+
+.akaire-replies {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.akaire-reply {
+  border-radius: 7px;
+  padding: 8px;
+  border: 1px solid #dbeafe;
+  background: #eff6ff;
+}
+
+.akaire-reply.claude {
+  border-color: #fed7aa;
+  background: #fff7ed;
+}
+
+.akaire-reply-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: #475569;
+  font-size: 11px;
+  font-weight: 800;
+  margin-bottom: 5px;
+}
+
+.akaire-reply-body {
+  color: #1f2937;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.akaire-inline-form {
+  margin-top: 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #f8fafc;
+  padding: 8px;
+}
+
+.akaire-reply .akaire-inline-form {
+  margin-top: 6px;
+  border-color: #bfdbfe;
+  background: #ffffff;
+}
+
+.akaire-inline-label {
+  display: block;
+  margin-bottom: 5px;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.akaire-inline-input {
+  width: 100%;
+  min-height: 72px;
+  max-height: 220px;
+  resize: vertical;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  padding: 8px 9px;
+  color: #111827;
+  background: #ffffff;
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.akaire-inline-input:focus {
+  outline: 0;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+}
+
+.akaire-inline-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.akaire-inline-error {
+  display: none;
+  margin-top: 7px;
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.akaire-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.akaire-action,
+.akaire-reply-action,
+.akaire-inline-button,
+.akaire-modal-button {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.akaire-action:hover,
+.akaire-reply-action:hover,
+.akaire-inline-button:hover,
+.akaire-modal-button:hover {
+  border-color: #2563eb;
+  color: #1d4ed8;
+}
+
+.akaire-action.danger:hover,
+.akaire-reply-action.danger:hover {
+  border-color: #dc2626;
+  color: #b91c1c;
+}
+
+.akaire-inline-button.primary,
+.akaire-modal-button.primary {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.akaire-inline-button:disabled {
+  opacity: .62;
+  cursor: not-allowed;
+}
+
+.akaire-reply-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.akaire-reply-action {
+  padding: 3px 5px;
+  font-size: 11px;
+}
+
+#akaire-sidebar-toggle {
+  position: fixed;
+  top: 14px;
+  right: calc(var(--akaire-panel-width) + 10px);
+  width: var(--akaire-toggle-size);
+  min-height: var(--akaire-toggle-size);
+  z-index: 2147483100;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #0f172a;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 0;
+  cursor: pointer;
+  transition: right 180ms ease, border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+#akaire-sidebar-toggle:hover {
+  border-color: #2563eb;
+  color: #1d4ed8;
+}
+
+#akaire-sidebar-toggle svg {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+}
+
+.akaire-toggle-count {
+  position: absolute;
+  top: -6px;
+  right: -5px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #0f172a;
+  color: #ffffff;
+  border: 2px solid #ffffff;
+  font-size: 10px;
+  font-weight: 900;
+  line-height: 1;
+}
+
+body.akaire-sidebar-collapsed #akaire-sidebar-toggle {
+  right: 14px;
+}
+
+#akaire-floating-button {
+  position: fixed;
+  right: calc(var(--akaire-panel-width) + 16px);
+  bottom: 20px;
+  z-index: 2147483100;
+  border: 0;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #ffffff;
+  padding: 12px 16px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 14px;
+  font-weight: 800;
+  box-shadow: 0 10px 24px rgba(37, 99, 235, 0.28);
+  cursor: pointer;
+  transition: right 180ms ease, background 120ms ease, box-shadow 120ms ease;
+}
+
+body.akaire-sidebar-collapsed #akaire-floating-button {
+  right: 20px;
+}
+
+#akaire-floating-button.is-selecting {
+  background: #f59e0b;
+}
+
+body.akaire-selecting * {
+  cursor: crosshair !important;
+}
+
+.akaire-hover-target {
+  outline: 2px solid rgba(37, 99, 235, 0.75) !important;
+  outline-offset: 2px !important;
+  background-color: rgba(37, 99, 235, 0.08) !important;
+}
+
+.akaire-selected-target {
+  outline: 3px solid #2563eb !important;
+  outline-offset: 3px !important;
+}
+
+.akaire-flash-target {
+  animation: akaireFlash 0.5s ease-in-out 1;
+}
+
+@keyframes akaireFlash {
+  0%, 100% { outline: 0 solid rgba(245, 158, 11, 0); }
+  30%, 70% { outline: 4px solid rgba(245, 158, 11, 0.95); outline-offset: 3px; }
+}
+
+#akaire-overlay-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  z-index: 2147482900;
+}
+
+.akaire-element-badge {
+  position: absolute;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #2563eb;
+  color: #ffffff;
+  border: 2px solid #ffffff;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.25);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 11px;
+  font-weight: 900;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+#akaire-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483200;
+  background: rgba(15, 23, 42, 0.42);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.akaire-modal {
+  width: min(560px, calc(100vw - 36px));
+  border-radius: 10px;
+  background: #ffffff;
+  color: #111827;
+  border: 1px solid #d1d5db;
+  box-shadow: 0 24px 70px rgba(15, 23, 42, 0.3);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  overflow: hidden;
+}
+
+.akaire-modal-head {
+  padding: 15px 16px;
+  border-bottom: 1px solid #e5e7eb;
+  font-size: 16px;
+  font-weight: 800;
+}
+
+.akaire-modal-body {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.akaire-field label {
+  display: block;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 800;
+  margin-bottom: 5px;
+}
+
+.akaire-field textarea,
+.akaire-field input {
+  width: 100%;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  padding: 9px 10px;
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #111827;
+  background: #ffffff;
+}
+
+.akaire-field textarea {
+  min-height: 82px;
+  resize: vertical;
+}
+
+.akaire-field code {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  border-radius: 6px;
+  background: #f1f5f9;
+  padding: 8px;
+  color: #334155;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+
+.akaire-modal-error {
+  display: none;
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 7px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+.akaire-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px 16px;
+}
+
+@media (max-width: 900px) {
+  body.akaire-active-body {
+    margin-right: 0 !important;
+  }
+  #akaire-panel {
+    width: min(100vw, var(--akaire-panel-width));
+  }
+  #akaire-sidebar-toggle,
+  body.akaire-sidebar-collapsed #akaire-sidebar-toggle {
+    right: 12px;
+  }
+  #akaire-floating-button {
+    right: 18px;
+    bottom: 18px;
+  }
+  body.akaire-sidebar-collapsed #akaire-floating-button {
+    right: 18px;
+  }
+}
+
+@media print {
+  body.akaire-active-body {
+    margin-right: 0 !important;
+  }
+  #akaire-panel,
+  #akaire-sidebar-toggle,
+  #akaire-floating-button,
+  #akaire-modal-backdrop,
+  #akaire-overlay-layer,
+  #akaire-csp-banner,
+  .akaire-element-badge {
+    display: none !important;
+  }
+}
+"""
+
+
+JS = r"""
+(function () {
+  "use strict";
+
+  const REVIEW_BASE = "/__akaire__";
+  const API = REVIEW_BASE + "/api/comments";
+  const SIDEBAR_STORAGE_KEY = "akaire-sidebar-collapsed";
+  const STABLE_ATTRS = ["data-testid", "data-test", "data-cy", "data-qa", "aria-label", "name", "role"];
+  const HASHY_CLASS = /^(?:css-|sc-|jsx-\d+|ng-|cdk-)|(?:^|[-_])[a-f0-9]{6,}(?:$|[-_])/i;
+  const OVERLAY_SELECTOR = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="modal" i], [class*="dialog" i], [class*="overlay" i]';
+  let comments = [];
+  let filter = "all";
+  let selectionMode = false;
+  let hoverTarget = null;
+  let selectedTarget = null;
+  let panelEl = null;
+  let listEl = null;
+  let countEl = null;
+  let sidebarToggleButton = null;
+  let floatingButton = null;
+  let overlayLayer = null;
+  let badgeTimer = null;
+  let sidebarCollapsed = false;
+  let activeInlineForm = null;
+  let bodyObserver = null;
+  let headObserver = null;
+  let bodyResizeObserver = null;
+  let mutationTimer = null;
+  let hydrationTimer = null;
+  let hydrationChanges = 0;
+  let retryCount = 0;
+  let tabId = sessionStorage.getItem("akaire-tab-id");
+  let heartbeatTimer = null;
+  let pollTimer = null;
+  let lastSignature = null;
+
+  if (!tabId) {
+    tabId = "tab_" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    try { sessionStorage.setItem("akaire-tab-id", tabId); } catch (error) {}
+  }
+
+  function init() {
+    sidebarCollapsed = readSidebarCollapsed();
+    document.body.classList.add("akaire-active-body");
+    document.body.classList.toggle("akaire-sidebar-collapsed", sidebarCollapsed);
+    createShell();
+    bindSelectionEvents();
+    bindSessionEvents();
+    bindRouteEvents();
+    startBodyObserver();
+    startHeadObserver();
+    waitForHydration().then(function () {
+      loadComments().then(function () {
+        retryMissingTargets();
+        startPolling();
+      });
+    });
+  }
+
+  function createElement(tag, options) {
+    const el = document.createElement(tag);
+    options = options || {};
+    if (options.className) el.className = options.className;
+    if (options.id) el.id = options.id;
+    if (options.text !== undefined) el.textContent = String(options.text);
+    if (options.attrs) {
+      Object.keys(options.attrs).forEach(function (key) {
+        el.setAttribute(key, String(options.attrs[key]));
+      });
+    }
+    if (options.dataset) {
+      Object.keys(options.dataset).forEach(function (key) {
+        el.dataset[key] = String(options.dataset[key]);
+      });
+    }
+    return el;
+  }
+
+  function createSvgElement(tag, attrs) {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    Object.keys(attrs || {}).forEach(function (key) {
+      el.setAttribute(key, String(attrs[key]));
+    });
+    return el;
+  }
+
+  function append(parent) {
+    for (let i = 1; i < arguments.length; i += 1) {
+      if (arguments[i]) parent.appendChild(arguments[i]);
+    }
+    return parent;
+  }
+
+  function createShell() {
+    panelEl = createElement("aside", { id: "akaire-panel", attrs: { "data-akaire-ui": "1" } });
+    const header = createElement("div", { className: "akaire-header" });
+    const titleRow = createElement("div", { className: "akaire-title-row" });
+    countEl = createElement("div", { id: "akaire-count", className: "akaire-count", text: "0" });
+    append(titleRow, createElement("div", { className: "akaire-title", text: "Akaire" }), countEl);
+    const tabs = createElement("div", { className: "akaire-tabs" });
+    ["open", "resolved", "all"].forEach(function (name) {
+      const button = createElement("button", {
+        className: "akaire-tab" + (name === "all" ? " is-active" : ""),
+        text: name,
+        attrs: { type: "button" },
+        dataset: { filter: name }
+      });
+      button.addEventListener("click", function () {
+        filter = button.dataset.filter || "all";
+        panelEl.querySelectorAll(".akaire-tab").forEach(function (tab) {
+          tab.classList.toggle("is-active", tab === button);
+        });
+        renderAll();
+      });
+      tabs.appendChild(button);
+    });
+    append(header, titleRow, tabs);
+    listEl = createElement("div", { id: "akaire-list" });
+    append(panelEl, header, listEl);
+    document.body.appendChild(panelEl);
+
+    sidebarToggleButton = createElement("button", {
+      id: "akaire-sidebar-toggle",
+      attrs: { type: "button", "data-akaire-ui": "1", "aria-controls": "akaire-panel" }
+    });
+    sidebarToggleButton.addEventListener("click", toggleSidebar);
+    document.body.appendChild(sidebarToggleButton);
+    renderSidebarToggle();
+
+    floatingButton = createElement("button", {
+      id: "akaire-floating-button",
+      text: "+ コメント追加",
+      attrs: { type: "button", "data-akaire-ui": "1" }
+    });
+    floatingButton.addEventListener("click", function () {
+      selectionMode ? stopSelectionMode() : startSelectionMode();
+    });
+    document.body.appendChild(floatingButton);
+
+    overlayLayer = createElement("div", { id: "akaire-overlay-layer", attrs: { "data-akaire-ui": "1" } });
+    document.body.appendChild(overlayLayer);
+
+    bindBadgeAutoUpdateEvents();
+  }
+
+  function bindBadgeAutoUpdateEvents() {
+    document.addEventListener("scroll", scheduleBadgeRender, { capture: true, passive: true });
+    window.addEventListener("scroll", scheduleBadgeRender, { passive: true });
+    window.addEventListener("resize", scheduleBadgeRender);
+    document.addEventListener("transitionend", scheduleBadgeRender, true);
+    document.addEventListener("animationend", scheduleBadgeRender, true);
+    window.addEventListener("load", scheduleBadgeRender, { passive: true });
+    if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
+      document.fonts.ready.then(scheduleBadgeRender).catch(function () {});
+    }
+    if (!bodyResizeObserver && window.ResizeObserver && document.body) {
+      bodyResizeObserver = new ResizeObserver(scheduleBadgeRender);
+      bodyResizeObserver.observe(document.body);
+    }
+  }
+
+  function readSidebarCollapsed() {
+    try {
+      return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function setSidebarCollapsed(collapsed) {
+    sidebarCollapsed = Boolean(collapsed);
+    document.body.classList.toggle("akaire-sidebar-collapsed", sidebarCollapsed);
+    try { window.localStorage.setItem(SIDEBAR_STORAGE_KEY, sidebarCollapsed ? "1" : "0"); } catch (error) {}
+    renderSidebarToggle();
+  }
+
+  function toggleSidebar() {
+    setSidebarCollapsed(!sidebarCollapsed);
+  }
+
+  function renderSidebarToggle() {
+    if (!sidebarToggleButton) return;
+    const label = sidebarCollapsed ? "コメント一覧を開く" : "コメント一覧を隠す";
+    const openCount = comments.filter(function (comment) { return comment.status === "open"; }).length;
+    const totalCount = comments.length;
+    sidebarToggleButton.setAttribute("aria-expanded", String(!sidebarCollapsed));
+    sidebarToggleButton.setAttribute("aria-label", label);
+    sidebarToggleButton.title = label + " / open " + openCount + ", total " + totalCount;
+    replaceChildren(sidebarToggleButton);
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2.4");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", sidebarCollapsed ? "M15 18l-6-6 6-6" : "M9 6l6 6-6 6");
+    svg.appendChild(path);
+    append(sidebarToggleButton, svg, createElement("span", {
+      className: "akaire-toggle-count",
+      text: totalCount ? String(totalCount) : "0"
+    }));
+  }
+
+  function replaceChildren(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  async function api(path, options) {
+    const opts = options || {};
+    opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+    const response = await fetch(path, opts);
+    const text = await response.text();
+    let payload = null;
+    if (text) {
+      try { payload = JSON.parse(text); } catch (error) { payload = { error: text }; }
+    }
+    if (!response.ok) throw new Error((payload && payload.error) || response.statusText);
+    return payload;
+  }
+
+  async function loadComments() {
+    try {
+      const payload = await api(API);
+      comments = Array.isArray(payload) ? payload : (payload.comments || []);
+      lastSignature = JSON.stringify(comments);
+      renderAll();
+    } catch (error) {
+      replaceChildren(listEl);
+      listEl.appendChild(createElement("div", {
+        className: "akaire-error",
+        text: "コメント取得に失敗しました: " + error.message
+      }));
+    }
+  }
+
+  function startPolling() {
+    if (pollTimer) return;
+    pollTimer = window.setInterval(pollComments, 4000);
+  }
+
+  function stopPolling() {
+    if (!pollTimer) return;
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
+
+  async function pollComments() {
+    if (document.hidden) return;
+    let payload;
+    try {
+      payload = await api(API);
+    } catch (error) {
+      return;
+    }
+    const next = Array.isArray(payload) ? payload : (payload.comments || []);
+    const signature = JSON.stringify(next);
+    if (signature === lastSignature) return;
+    comments = next;
+    lastSignature = signature;
+    renderAll();
+  }
+
+  function renderAll() {
+    renderList();
+    renderBadges();
+  }
+
+  function currentRoute() {
+    return window.location.pathname + window.location.search + window.location.hash;
+  }
+
+  function normalizedRoute(route) {
+    let raw = String(route || "/");
+    const hashIndex = raw.indexOf("#");
+    if (hashIndex !== -1) raw = raw.slice(0, hashIndex);
+    let pathname = raw;
+    let search = "";
+    const queryIndex = raw.indexOf("?");
+    if (queryIndex !== -1) {
+      pathname = raw.slice(0, queryIndex);
+      search = raw.slice(queryIndex + 1);
+    }
+    if (!pathname) pathname = "/";
+    const pairs = [];
+    new URLSearchParams(search).forEach(function (value, key) {
+      pairs.push(key + "=" + value);
+    });
+    pairs.sort();
+    return pathname + (pairs.length ? "?" + pairs.join("&") : "");
+  }
+
+  function routeMatches(comment) {
+    return normalizedRoute(comment.route) === normalizedRoute(currentRoute());
+  }
+
+  function sortedComments() {
+    return comments.slice().sort(function (a, b) {
+      return String(a.created_at || "").localeCompare(String(b.created_at || ""));
+    });
+  }
+
+  function visibleComments() {
+    let sorted = sortedComments();
+    if (filter !== "all") sorted = sorted.filter(function (comment) { return comment.status === filter; });
+    return sorted;
+  }
+
+  function renderList() {
+    const uiState = captureListUiState();
+    const visible = visibleComments();
+    const openCount = comments.filter(function (comment) { return comment.status === "open"; }).length;
+    countEl.textContent = String(openCount) + "/" + String(comments.length);
+    renderSidebarToggle();
+    replaceChildren(listEl);
+    if (!visible.length) {
+      listEl.appendChild(createElement("div", { className: "akaire-empty", text: "表示対象のコメントはありません。" }));
+      return;
+    }
+    const indexById = indexMap();
+    visible.forEach(function (comment) {
+      listEl.appendChild(renderCard(comment, indexById.get(comment.id)));
+    });
+    restoreListUiState(uiState);
+  }
+
+  function captureListUiState() {
+    const state = { scrollTop: listEl ? listEl.scrollTop : 0, expandedIds: [], form: null };
+    if (!listEl) return state;
+    listEl.querySelectorAll(".akaire-card").forEach(function (card) {
+      if (card.dataset.commentId && card.querySelector(".akaire-quote.is-expanded")) {
+        state.expandedIds.push(card.dataset.commentId);
+      }
+    });
+    if (activeInlineForm) {
+      const key = inlineFormKey(activeInlineForm);
+      const form = listEl.querySelector("[data-inline-key=\"" + cssEscape(key) + "\"]");
+      const textarea = form ? form.querySelector(".akaire-inline-input") : null;
+      if (textarea) {
+        state.form = {
+          key: key,
+          value: textarea.value,
+          selectionStart: textarea.selectionStart,
+          selectionEnd: textarea.selectionEnd,
+          focused: document.activeElement === textarea
+        };
+      }
+    }
+    return state;
+  }
+
+  function restoreListUiState(state) {
+    if (!listEl) return;
+    state.expandedIds.forEach(function (id) {
+      const card = listEl.querySelector(".akaire-card[data-comment-id=\"" + cssEscape(id) + "\"]");
+      if (!card) return;
+      const quote = card.querySelector(".akaire-quote");
+      const toggle = card.querySelector(".akaire-quote-toggle");
+      if (!quote) return;
+      quote.classList.add("is-expandable", "is-expanded");
+      quote.setAttribute("role", "button");
+      quote.setAttribute("tabindex", "0");
+      quote.setAttribute("aria-expanded", "true");
+      if (toggle) {
+        toggle.hidden = false;
+        toggle.textContent = "折りたたむ";
+      }
+    });
+    if (state.form) {
+      const form = listEl.querySelector("[data-inline-key=\"" + cssEscape(state.form.key) + "\"]");
+      const textarea = form ? form.querySelector(".akaire-inline-input") : null;
+      if (textarea) {
+        textarea.value = state.form.value;
+        if (state.form.focused) {
+          textarea.focus();
+          try { textarea.setSelectionRange(state.form.selectionStart, state.form.selectionEnd); } catch (error) {}
+        }
+      }
+    }
+    listEl.scrollTop = state.scrollTop;
+  }
+
+  function renderCard(comment, index) {
+    const card = createElement("article", {
+      className: "akaire-card",
+      dataset: { commentId: comment.id || "" }
+    });
+    card.addEventListener("click", function (event) {
+      if (event.target.closest("button, textarea, input, form, label")) return;
+      scrollToTarget(card.dataset.commentId);
+    });
+    const head = createElement("div", { className: "akaire-card-header" });
+    append(head,
+      renderCardIndex(comment, index),
+      createElement("span", { className: "akaire-status " + (comment.status || "open"), text: comment.status || "open" })
+    );
+    const body = createElement("div", { className: "akaire-card-body" });
+    append(body, createElement("code", { className: "akaire-selector", text: comment.selector || "" }));
+    body.appendChild(renderQuote(comment.selected_text || ""));
+    if (isActiveInlineForm("comment-edit", comment.id)) {
+      body.appendChild(renderInlineForm({
+        mode: "comment-edit",
+        commentId: comment.id,
+        body: comment.body || "",
+        label: "コメントを編集",
+        placeholder: "コメントを入力",
+        primaryLabel: "保存"
+      }));
+    } else {
+      body.appendChild(createElement("div", { className: "akaire-body-text", text: comment.body || "" }));
+    }
+    const route = comment.route || "/";
+    const meta = createElement("div", { className: "akaire-meta" });
+    meta.appendChild(createElement("div", {
+      text: "作成: " + formatDate(comment.created_at) + " / 更新: " + formatDate(comment.updated_at)
+    }));
+    meta.appendChild(createElement("div", {
+      text: "id: " + (comment.id || "") + " / by " + (comment.author || "user")
+    }));
+    meta.appendChild(createElement("span", {
+      className: "akaire-route" + (routeMatches(comment) ? "" : " is-off-route"),
+      text: route
+    }));
+    body.appendChild(meta);
+    const replies = createElement("div", { className: "akaire-replies" });
+    (comment.replies || []).forEach(function (reply) {
+      replies.appendChild(renderReply(comment, reply));
+    });
+    if (isActiveInlineForm("reply", comment.id)) {
+      replies.appendChild(renderInlineForm({
+        mode: "reply",
+        commentId: comment.id,
+        body: "",
+        label: "返信を追加",
+        placeholder: "返信を書く",
+        primaryLabel: "送信"
+      }));
+    }
+    body.appendChild(replies);
+    body.appendChild(renderActions(comment));
+    append(card, head, body);
+    return card;
+  }
+
+  function renderCardIndex(comment, index) {
+    if ((comment.status || "open") === "resolved") {
+      const marker = createElement("span", {
+        className: "akaire-card-index is-resolved",
+        attrs: { "aria-label": "解決済み" }
+      });
+      const svg = createSvgElement("svg", {
+        viewBox: "0 0 16 16",
+        "aria-hidden": "true",
+        focusable: "false"
+      });
+      svg.appendChild(createSvgElement("path", { d: "M3.5 8.5 6.6 11.5 12.8 4.5" }));
+      marker.appendChild(svg);
+      return marker;
+    }
+    return createElement("span", { className: "akaire-card-index", text: String(index || "?") });
+  }
+
+  function renderQuote(text) {
+    const wrap = createElement("div", { className: "akaire-quote-wrap" });
+    const quote = createElement("div", { className: "akaire-quote", text: text });
+    const toggle = createElement("button", {
+      className: "akaire-quote-toggle",
+      text: "全文を表示",
+      attrs: { type: "button", hidden: "hidden" }
+    });
+    quote.addEventListener("click", function (event) {
+      if (!quote.classList.contains("is-expandable")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      toggleQuote(quote, toggle);
+    });
+    quote.addEventListener("keydown", function (event) {
+      if (!quote.classList.contains("is-expandable")) return;
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      event.stopPropagation();
+      toggleQuote(quote, toggle);
+    });
+    toggle.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleQuote(quote, toggle);
+    });
+    append(wrap, quote, toggle);
+    window.requestAnimationFrame(function () { prepareQuoteToggle(quote, toggle); });
+    return wrap;
+  }
+
+  function prepareQuoteToggle(quote, toggle) {
+    if (quote.scrollHeight <= quote.clientHeight + 1) return;
+    quote.classList.add("is-expandable");
+    quote.setAttribute("role", "button");
+    quote.setAttribute("tabindex", "0");
+    quote.setAttribute("aria-expanded", "false");
+    toggle.hidden = false;
+  }
+
+  function toggleQuote(quote, toggle) {
+    const expanded = !quote.classList.contains("is-expanded");
+    quote.classList.toggle("is-expanded", expanded);
+    quote.setAttribute("aria-expanded", expanded ? "true" : "false");
+    toggle.textContent = expanded ? "折りたたむ" : "全文を表示";
+  }
+
+  function renderReply(comment, reply) {
+    const item = createElement("div", {
+      className: "akaire-reply " + (reply.author || "user"),
+      dataset: { replyId: reply.id || "" }
+    });
+    const head = createElement("div", { className: "akaire-reply-head" });
+    const actions = createElement("span", { className: "akaire-reply-actions" });
+    append(actions,
+      actionButton("編集", "reply-edit", comment.id, reply.id),
+      actionButton("削除", "reply-delete", comment.id, reply.id, true)
+    );
+    append(head,
+      createElement("span", { text: (reply.author || "user") + " · " + formatDate(reply.created_at) }),
+      actions
+    );
+    item.appendChild(head);
+    if (isActiveInlineForm("reply-edit", comment.id, reply.id)) {
+      item.appendChild(renderInlineForm({
+        mode: "reply-edit",
+        commentId: comment.id,
+        replyId: reply.id,
+        body: reply.body || "",
+        label: "返信を編集",
+        placeholder: "返信を入力",
+        primaryLabel: "保存"
+      }));
+    } else {
+      item.appendChild(createElement("div", { className: "akaire-reply-body", text: reply.body || "" }));
+    }
+    return item;
+  }
+
+  function renderActions(comment) {
+    const actions = createElement("div", { className: "akaire-actions" });
+    append(actions,
+      actionButton("編集", "edit", comment.id),
+      actionButton("返信", "reply", comment.id),
+      actionButton(comment.status === "resolved" ? "再オープン" : "解決", "toggle", comment.id),
+      actionButton("削除", "delete", comment.id, "", true)
+    );
+    return actions;
+  }
+
+  function actionButton(label, action, id, rid, danger) {
+    const className = (action.indexOf("reply-") === 0 ? "akaire-reply-action" : "akaire-action") + (danger ? " danger" : "");
+    const button = createElement("button", {
+      className: className,
+      text: label,
+      attrs: { type: "button" },
+      dataset: { action: action, id: id || "", rid: rid || "" }
+    });
+    button.addEventListener("click", onActionClick);
+    return button;
+  }
+
+  function isActiveInlineForm(mode, commentId, replyId) {
+    if (!activeInlineForm) return false;
+    return activeInlineForm.mode === mode &&
+      activeInlineForm.commentId === commentId &&
+      String(activeInlineForm.replyId || "") === String(replyId || "");
+  }
+
+  function inlineFormKey(state) {
+    return state.mode + ":" + state.commentId + ":" + (state.replyId || "");
+  }
+
+  function renderInlineForm(options) {
+    const state = { mode: options.mode, commentId: options.commentId, replyId: options.replyId || "" };
+    const form = createElement("form", {
+      className: "akaire-inline-form",
+      dataset: {
+        inlineKey: inlineFormKey(state),
+        inlineMode: options.mode,
+        id: options.commentId,
+        rid: options.replyId || ""
+      }
+    });
+    const label = createElement("label", { className: "akaire-inline-label", text: options.label });
+    const textarea = createElement("textarea", {
+      className: "akaire-inline-input",
+      text: options.body || "",
+      attrs: { placeholder: options.placeholder || "" }
+    });
+    const errorEl = createElement("div", { className: "akaire-inline-error" });
+    const actions = createElement("div", { className: "akaire-inline-actions" });
+    const cancel = createElement("button", {
+      className: "akaire-inline-button",
+      text: "キャンセル",
+      attrs: { type: "button" },
+      dataset: { formAction: "cancel" }
+    });
+    cancel.addEventListener("click", onInlineFormCancel);
+    const save = createElement("button", {
+      className: "akaire-inline-button primary",
+      text: options.primaryLabel || "保存",
+      attrs: { type: "submit" }
+    });
+    append(actions, cancel, save);
+    append(form, label, textarea, errorEl, actions);
+    form.addEventListener("submit", onInlineFormSubmit);
+    form.addEventListener("keydown", onInlineFormKeyDown);
+    form.addEventListener("click", function (event) { event.stopPropagation(); });
+    return form;
+  }
+
+  function openInlineForm(state) {
+    activeInlineForm = { mode: state.mode, commentId: state.commentId, replyId: state.replyId || "" };
+    renderList();
+    focusInlineForm(activeInlineForm);
+  }
+
+  function closeInlineForm() {
+    activeInlineForm = null;
+    renderList();
+  }
+
+  function focusInlineForm(state) {
+    const key = inlineFormKey(state);
+    const textarea = listEl.querySelector("[data-inline-key=\"" + cssEscape(key) + "\"] .akaire-inline-input");
+    if (!textarea) return;
+    textarea.focus();
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+  }
+
+  async function onActionClick(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    const button = event.currentTarget;
+    const action = button.dataset.action;
+    const id = button.dataset.id;
+    const comment = comments.find(function (item) { return item.id === id; });
+    if (!comment) return;
+    try {
+      if (action === "edit") {
+        openInlineForm({ mode: "comment-edit", commentId: id });
+        return;
+      } else if (action === "delete") {
+        if (!window.confirm("このコメントを削除しますか？")) return;
+        await api(API + "/" + encodeURIComponent(id), { method: "DELETE" });
+      } else if (action === "toggle") {
+        const status = comment.status === "resolved" ? "open" : "resolved";
+        await api(API + "/" + encodeURIComponent(id), { method: "PATCH", body: JSON.stringify({ status: status }) });
+      } else if (action === "reply") {
+        openInlineForm({ mode: "reply", commentId: id });
+        return;
+      } else if (action === "reply-edit") {
+        const rid = button.dataset.rid;
+        openInlineForm({ mode: "reply-edit", commentId: id, replyId: rid });
+        return;
+      } else if (action === "reply-delete") {
+        const deleteId = button.dataset.rid;
+        if (!window.confirm("この返信を削除しますか？")) return;
+        await api(API + "/" + encodeURIComponent(id) + "/replies/" + encodeURIComponent(deleteId), { method: "DELETE" });
+      }
+      await loadComments();
+    } catch (error) {
+      window.alert(error.message);
+    }
+  }
+
+  async function onInlineFormSubmit(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    const form = event.currentTarget;
+    const mode = form.dataset.inlineMode;
+    const id = form.dataset.id;
+    const rid = form.dataset.rid;
+    const textarea = form.querySelector(".akaire-inline-input");
+    const body = textarea.value.trim();
+    if (!body) {
+      setInlineError(form, "本文は必須です。");
+      return;
+    }
+    setInlineError(form, "");
+    setInlineBusy(form, true);
+    try {
+      if (mode === "reply") {
+        await api(API + "/" + encodeURIComponent(id) + "/replies", {
+          method: "POST",
+          body: JSON.stringify({ body: body, author: "user" })
+        });
+      } else if (mode === "comment-edit") {
+        await api(API + "/" + encodeURIComponent(id), {
+          method: "PATCH",
+          body: JSON.stringify({ body: body })
+        });
+      } else if (mode === "reply-edit") {
+        await api(API + "/" + encodeURIComponent(id) + "/replies/" + encodeURIComponent(rid), {
+          method: "PATCH",
+          body: JSON.stringify({ body: body })
+        });
+      }
+      activeInlineForm = null;
+      await loadComments();
+    } catch (error) {
+      setInlineError(form, error.message);
+      setInlineBusy(form, false);
+    }
+  }
+
+  function onInlineFormKeyDown(event) {
+    if (!event.target.closest(".akaire-inline-input")) return;
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof event.currentTarget.requestSubmit === "function") event.currentTarget.requestSubmit();
+      else event.currentTarget.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeInlineForm();
+    }
+  }
+
+  function onInlineFormCancel(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    closeInlineForm();
+  }
+
+  function setInlineError(form, message) {
+    const errorEl = form.querySelector(".akaire-inline-error");
+    if (!errorEl) return;
+    errorEl.textContent = message || "";
+    errorEl.style.display = message ? "block" : "none";
+  }
+
+  function setInlineBusy(form, busy) {
+    form.querySelectorAll("button, textarea").forEach(function (control) {
+      control.disabled = busy;
+    });
+  }
+
+  function startSelectionMode() {
+    selectionMode = true;
+    document.body.classList.add("akaire-selecting");
+    floatingButton.classList.add("is-selecting");
+    floatingButton.textContent = "選択中";
+  }
+
+  function stopSelectionMode() {
+    selectionMode = false;
+    document.body.classList.remove("akaire-selecting");
+    floatingButton.classList.remove("is-selecting");
+    floatingButton.textContent = "+ コメント追加";
+    clearHover();
+    if (selectedTarget) selectedTarget.classList.remove("akaire-selected-target");
+    selectedTarget = null;
+  }
+
+  function bindSelectionEvents() {
+    document.addEventListener("mouseover", function (event) {
+      if (!selectionMode) return;
+      const target = event.target;
+      if (!isReviewable(target)) return;
+      if (hoverTarget === target) return;
+      clearHover();
+      hoverTarget = target;
+      hoverTarget.classList.add("akaire-hover-target");
+    }, true);
+    document.addEventListener("mouseout", function (event) {
+      if (!selectionMode || !hoverTarget) return;
+      if (event.target === hoverTarget) clearHover();
+    }, true);
+    document.addEventListener("click", function (event) {
+      if (!selectionMode) return;
+      const target = event.target;
+      if (!isReviewable(target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      selectElement(target);
+    }, true);
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "]" && !isTextInputTarget(event.target)) {
+        event.preventDefault();
+        toggleSidebar();
+        return;
+      }
+      if (event.key === "Escape" && selectionMode) stopSelectionMode();
+    });
+  }
+
+  function clearHover() {
+    if (hoverTarget) hoverTarget.classList.remove("akaire-hover-target");
+    hoverTarget = null;
+  }
+
+  function isReviewable(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.closest("[data-akaire-ui]")) return false;
+    if (["HTML", "HEAD", "BODY", "SCRIPT", "STYLE", "META", "LINK"].indexOf(node.tagName) >= 0) return false;
+    return true;
+  }
+
+  function isTextInputTarget(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tagName = node.tagName;
+    return node.isContentEditable || tagName === "TEXTAREA" || tagName === "INPUT" || tagName === "SELECT";
+  }
+
+  function selectElement(target) {
+    if (selectedTarget) selectedTarget.classList.remove("akaire-selected-target");
+    clearHover();
+    selectedTarget = target;
+    selectedTarget.classList.add("akaire-selected-target");
+    const context = collectElementContext(target);
+    const selector = generateSelector(target, context);
+    const selectedText = extractText(target, 100);
+    showModal(selector, selectedText, context);
+  }
+
+  function showModal(selector, selectedText, context) {
+    const backdrop = createElement("div", {
+      id: "akaire-modal-backdrop",
+      attrs: { "data-akaire-ui": "1" }
+    });
+    const modal = createElement("div", { className: "akaire-modal", attrs: { role: "dialog", "aria-modal": "true" } });
+    const head = createElement("div", { className: "akaire-modal-head", text: "コメント追加" });
+    const body = createElement("div", { className: "akaire-modal-body" });
+    const targetField = createField("対象", "code", selector);
+    const selectedField = createField("選択テキスト", "textarea", selectedText, "akaire-selected-text");
+    const commentField = createField("コメント", "textarea", "", "akaire-comment-body");
+    const errorEl = createElement("div", { id: "akaire-modal-error", className: "akaire-modal-error" });
+    append(body, targetField, selectedField, commentField, errorEl);
+    const actions = createElement("div", { className: "akaire-modal-actions" });
+    const cancel = createElement("button", { className: "akaire-modal-button", text: "キャンセル", attrs: { type: "button" } });
+    const save = createElement("button", { className: "akaire-modal-button primary", text: "保存", attrs: { type: "button" } });
+    append(actions, cancel, save);
+    append(modal, head, body, actions);
+    backdrop.appendChild(modal);
+    document.body.appendChild(backdrop);
+    const bodyInput = backdrop.querySelector("#akaire-comment-body");
+    const textInput = backdrop.querySelector("#akaire-selected-text");
+    setTimeout(function () { bodyInput.focus(); }, 0);
+    const close = function () {
+      backdrop.remove();
+      stopSelectionMode();
+    };
+    cancel.addEventListener("click", close);
+    backdrop.addEventListener("click", function (event) {
+      if (event.target === backdrop) close();
+    });
+    save.addEventListener("click", async function () {
+      const commentBody = bodyInput.value.trim();
+      if (!commentBody) {
+        errorEl.textContent = "コメントは必須です。";
+        errorEl.style.display = "block";
+        return;
+      }
+      try {
+        await api(API, {
+          method: "POST",
+          body: JSON.stringify({
+            route: currentRoute(),
+            selector: selector,
+            selected_text: textInput.value.trim(),
+            body: commentBody,
+            author: "user",
+            element_context: context
+          })
+        });
+        backdrop.remove();
+        stopSelectionMode();
+        await loadComments();
+      } catch (error) {
+        errorEl.textContent = error.message;
+        errorEl.style.display = "block";
+      }
+    });
+  }
+
+  function createField(labelText, kind, value, id) {
+    const field = createElement("div", { className: "akaire-field" });
+    const label = createElement("label", { text: labelText });
+    if (id) label.setAttribute("for", id);
+    let input;
+    if (kind === "code") {
+      input = createElement("code", { text: value || "" });
+    } else {
+      input = createElement("textarea", { id: id || "", text: value || "" });
+    }
+    append(field, label, input);
+    return field;
+  }
+
+  function renderBadges() {
+    if (!overlayLayer) return;
+    replaceChildren(overlayLayer);
+    const overlayRect = overlayLayer.getBoundingClientRect();
+    const indexById = indexMap();
+    const badgesPerTarget = new Map();
+    sortedComments().filter(function (comment) {
+      return (comment.status || "open") === "open" && routeMatches(comment);
+    }).forEach(function (comment) {
+      const target = findElementBySelector(comment);
+      if (!target) return;
+      const rect = target.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return;
+      const stackIndex = badgesPerTarget.get(target) || 0;
+      badgesPerTarget.set(target, stackIndex + 1);
+      const badge = createElement("button", {
+        className: "akaire-element-badge",
+        text: String(indexById.get(comment.id) || "?"),
+        attrs: { type: "button", "data-akaire-ui": "1" },
+        dataset: { commentId: comment.id }
+      });
+      badge.style.left = (rect.left - overlayRect.left - 8 + stackIndex * 24) + "px";
+      badge.style.top = (rect.top - overlayRect.top - 8) + "px";
+      badge.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        focusCard(comment.id);
+      });
+      overlayLayer.appendChild(badge);
+    });
+  }
+
+  function scheduleBadgeRender() {
+    if (badgeTimer) window.cancelAnimationFrame(badgeTimer);
+    badgeTimer = window.requestAnimationFrame(renderBadges);
+  }
+
+  function focusCard(id) {
+    if (sidebarCollapsed) setSidebarCollapsed(false);
+    let card = listEl.querySelector("[data-comment-id=\"" + cssEscape(id) + "\"]");
+    if (!card) {
+      filter = "all";
+      document.querySelectorAll(".akaire-tab").forEach(function (tab) {
+        tab.classList.toggle("is-active", tab.dataset.filter === "all");
+      });
+      renderList();
+      card = listEl.querySelector("[data-comment-id=\"" + cssEscape(id) + "\"]");
+    }
+    if (!card) return;
+    card.scrollIntoView({ block: "center", behavior: "smooth" });
+    listEl.querySelectorAll(".akaire-card").forEach(function (item) { item.classList.remove("is-focused"); });
+    card.classList.add("is-focused");
+    setTimeout(function () { card.classList.remove("is-focused"); }, 1200);
+  }
+
+  function scrollToTarget(id) {
+    const comment = comments.find(function (item) { return item.id === id; });
+    if (!comment) return;
+    const target = findElementBySelector(comment);
+    if (!target) {
+      focusCard(id);
+      return;
+    }
+    target.scrollIntoView({ block: "center", behavior: "smooth" });
+    target.classList.add("akaire-flash-target");
+    setTimeout(function () { target.classList.remove("akaire-flash-target"); }, 600);
+  }
+
+  function indexMap() {
+    const map = new Map();
+    sortedComments().filter(function (comment) {
+      return (comment.status || "open") === "open";
+    }).forEach(function (comment, idx) {
+      map.set(comment.id, idx + 1);
+    });
+    return map;
+  }
+
+  function safeQuery(selector) {
+    if (!selector) return null;
+    if (selector.indexOf("akaire-text:") === 0 || selector.indexOf("html-review-text:") === 0) {
+      return findByTextSelector(selector);
+    }
+    try { return document.querySelector(selector); } catch (error) { return null; }
+  }
+
+  function findElementBySelector(comment) {
+    const ctx = comment.element_context || {};
+    const direct = safeQuery(comment.selector);
+    if (direct && elementContextMatches(direct, ctx)) return direct;
+    const tag = String(ctx.tag || "").toLowerCase();
+    const expectedText = normalizeText(ctx.text || "");
+    let candidates = Array.from(document.querySelectorAll(tag || "*")).filter(isReviewable);
+    if (expectedText) {
+      candidates = candidates.filter(function (el) {
+        return textMatchScore(el, expectedText) > 0;
+      });
+    }
+    if (candidates.length > 1 && Array.isArray(ctx.classes) && ctx.classes.length) {
+      candidates = candidates.filter(function (el) {
+        return ctx.classes.some(function (name) { return el.classList && el.classList.contains(name); });
+      });
+    }
+    candidates = candidates.filter(function (el) {
+      return overlayContextMatches(el, ctx.overlay);
+    });
+    return bestElementCandidate(candidates, ctx, expectedText);
+  }
+
+  function elementContextMatches(element, ctx) {
+    if (!hasElementContext(ctx)) return true;
+    const tag = String(ctx.tag || "").toLowerCase();
+    if (tag && element.tagName.toLowerCase() !== tag) return false;
+    const expectedText = normalizeText(ctx.text || "");
+    if (expectedText && textMatchScore(element, expectedText) <= 0) return false;
+    return overlayContextMatches(element, ctx.overlay);
+  }
+
+  function hasElementContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return false;
+    return Boolean(ctx.tag || normalizeText(ctx.text || "") ||
+      (Array.isArray(ctx.classes) && ctx.classes.length) ||
+      ctx.position || normalizeOverlayContext(ctx.overlay));
+  }
+
+  function textMatchScore(element, expectedText) {
+    if (!expectedText) return 0;
+    const text = normalizeText(element.textContent || "");
+    if (text === expectedText) return 3;
+    if (text.slice(0, expectedText.length) === expectedText) return 2;
+    if (text.indexOf(expectedText) >= 0) return 1;
+    return -1;
+  }
+
+  function bestElementCandidate(candidates, ctx, expectedText) {
+    if (!candidates.length) return null;
+    return candidates.map(function (el, index) {
+      return {
+        el: el,
+        index: index,
+        textScore: textMatchScore(el, expectedText),
+        distance: positionDistance(el, ctx.position)
+      };
+    }).sort(function (a, b) {
+      if (a.textScore !== b.textScore) return b.textScore - a.textScore;
+      if (a.distance !== b.distance) return a.distance - b.distance;
+      return a.index - b.index;
+    })[0].el;
+  }
+
+  function positionDistance(element, position) {
+    if (!position) return Number.POSITIVE_INFINITY;
+    const expectedX = Number(position.x);
+    const expectedY = Number(position.y);
+    if (!Number.isFinite(expectedX) || !Number.isFinite(expectedY)) return Number.POSITIVE_INFINITY;
+    const rect = element.getBoundingClientRect();
+    const x = rect.left + window.scrollX;
+    const y = rect.top + window.scrollY;
+    const dx = x - expectedX;
+    const dy = y - expectedY;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  function findByTextSelector(selector) {
+    const parts = selector.split(":");
+    if (parts.length < 3) return null;
+    const tag = parts[1] || "*";
+    const expectedHash = parts[2];
+    const candidates = Array.from(document.querySelectorAll(tag)).filter(isReviewable);
+    return candidates.find(function (el) {
+      return hashText(normalizeText(el.textContent || "").slice(0, 100)) === expectedHash;
+    }) || null;
+  }
+
+  function generateSelector(element, context) {
+    if (element.id && unique("#" + cssEscape(element.id), element)) return "#" + cssEscape(element.id);
+    for (let i = 0; i < STABLE_ATTRS.length; i += 1) {
+      const attr = STABLE_ATTRS[i];
+      const value = element.getAttribute(attr);
+      if (!value) continue;
+      const selector = element.tagName.toLowerCase() + "[" + attr + "=\"" + cssString(value) + "\"]";
+      if (unique(selector, element)) return selector;
+    }
+    const text = normalizeText(element.textContent || "").slice(0, 100);
+    if (text && text.length >= 4) {
+      const tag = element.tagName.toLowerCase();
+      const matches = Array.from(document.querySelectorAll(tag)).filter(function (candidate) {
+        return normalizeText(candidate.textContent || "").slice(0, 100) === text;
+      });
+      if (matches.length === 1 && matches[0] === element) return "akaire-text:" + tag + ":" + hashText(text);
+    }
+    const classSelector = classBasedSelector(element);
+    if (classSelector && unique(classSelector, element)) return classSelector;
+    const scoped = scopedSelector(element);
+    if (scoped && unique(scoped, element)) return scoped;
+    const loose = fallbackSelector(element);
+    if (loose && unique(loose, element)) return loose;
+    const robust = robustPathSelector(element);
+    if (robust) return robust;
+    const id = element.getAttribute("data-akaire-id") || ("akaire_" + Math.random().toString(36).slice(2));
+    element.setAttribute("data-akaire-id", id);
+    context.akaire_id = id;
+    return "[data-akaire-id=\"" + cssString(id) + "\"]";
+  }
+
+  function unique(selector, element) {
+    try {
+      const matches = Array.from(document.querySelectorAll(selector));
+      return matches.length === 1 && matches[0] === element;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function classBasedSelector(element) {
+    const classes = stableClasses(element).slice(0, 3);
+    if (!classes.length) return "";
+    return element.tagName.toLowerCase() + classes.map(function (name) { return "." + cssEscape(name); }).join("");
+  }
+
+  function scopedSelector(element) {
+    let node = element.parentElement;
+    let depth = 0;
+    const child = selectorPart(element);
+    while (node && node !== document.body && depth < 5) {
+      const parent = node.id ? "#" + cssEscape(node.id) : classBasedSelector(node);
+      if (parent) return parent + " " + child;
+      node = node.parentElement;
+      depth += 1;
+    }
+    return "";
+  }
+
+  function fallbackSelector(element) {
+    const tag = element.tagName.toLowerCase();
+    const classes = stableClasses(element).slice(0, 1);
+    return tag + (classes.length ? "." + cssEscape(classes[0]) : "") + ":nth-of-type(" + nthOfType(element) + ")";
+  }
+
+  function robustPathSelector(element) {
+    if (element === document.body) return "body";
+    const parts = [];
+    let node = element;
+    while (node && node.nodeType === 1 && node !== document.body) {
+      parts.unshift(selectorPart(node));
+      node = node.parentElement;
+    }
+    if (!parts.length) return "";
+    return "body > " + parts.join(" > ");
+  }
+
+  function selectorPart(element) {
+    const tag = element.tagName.toLowerCase();
+    const classes = stableClasses(element).slice(0, 2).map(function (name) { return "." + cssEscape(name); }).join("");
+    return tag + classes + ":nth-of-type(" + nthOfType(element) + ")";
+  }
+
+  function stableClasses(element) {
+    return Array.from(element.classList || []).filter(function (name) {
+      return name.indexOf("akaire") !== 0 && !HASHY_CLASS.test(name);
+    });
+  }
+
+  function nthOfType(element) {
+    let n = 1;
+    let sibling = element;
+    while ((sibling = sibling.previousElementSibling)) {
+      if (sibling.tagName === element.tagName) n += 1;
+    }
+    return n;
+  }
+
+  function closestContentOverlay(element) {
+    if (!element || element.nodeType !== 1) return null;
+    const overlay = element.closest(OVERLAY_SELECTOR);
+    if (overlay && overlay.closest("[data-akaire-ui]")) return null;
+    return overlay || null;
+  }
+
+  function collectOverlayContext(element) {
+    const overlay = closestContentOverlay(element);
+    if (!overlay) return null;
+    return {
+      tag: overlay.tagName.toLowerCase(),
+      text: extractText(overlay, 80)
+    };
+  }
+
+  function overlayContextMatches(element, expectedOverlay) {
+    const expected = normalizeOverlayContext(expectedOverlay);
+    const actual = collectOverlayContext(element);
+    if (!expected && !actual) return true;
+    if (!expected || !actual) return false;
+    return expected.tag === actual.tag && expected.text === actual.text;
+  }
+
+  function normalizeOverlayContext(value) {
+    if (!value || typeof value !== "object") return null;
+    const tag = String(value.tag || "").toLowerCase();
+    const text = normalizeText(value.text || "");
+    if (!tag && !text) return null;
+    return { tag: tag, text: text };
+  }
+
+  function collectElementContext(element) {
+    const rect = element.getBoundingClientRect();
+    const chain = [];
+    let parent = element.parentElement;
+    while (parent && parent !== document.body && chain.length < 5) {
+      chain.push({
+        tag: parent.tagName.toLowerCase(),
+        classes: stableClasses(parent).slice(0, 5),
+        id: parent.id || null
+      });
+      parent = parent.parentElement;
+    }
+    return {
+      tag: element.tagName.toLowerCase(),
+      classes: stableClasses(element).slice(0, 8),
+      text: extractText(element, 100),
+      position: {
+        x: Math.round(rect.left + window.scrollX),
+        y: Math.round(rect.top + window.scrollY),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height)
+      },
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      parent_chain: chain,
+      overlay: collectOverlayContext(element)
+    };
+  }
+
+  function extractText(element, maxLength) {
+    return normalizeText(element.textContent || "").slice(0, maxLength || 40);
+  }
+
+  function normalizeText(value) {
+    return String(value || "").replace(/\s+/g, " ").trim();
+  }
+
+  function cssEscape(value) {
+    if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(String(value));
+    return String(value).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
+  }
+
+  function cssString(value) {
+    return String(value).replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
+  }
+
+  function hashText(value) {
+    let hash = 2166136261;
+    for (let i = 0; i < value.length; i += 1) {
+      hash ^= value.charCodeAt(i);
+      hash += (hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24);
+    }
+    return (hash >>> 0).toString(36);
+  }
+
+  function formatDate(value) {
+    if (!value) return "";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return date.toLocaleString("ja-JP", { hour12: false });
+  }
+
+  function startBodyObserver() {
+    if (bodyObserver || !document.body) return;
+    bodyObserver = new MutationObserver(function (mutations) {
+      if (document.hidden) return;
+      if (mutations.length && mutations.every(isReviewUiMutation)) return;
+      hydrationChanges += 1;
+      debounceMutationRender();
+    });
+    bodyObserver.observe(document.body, { childList: true, subtree: true, attributes: true });
+  }
+
+  function isReviewUiMutation(mutation) {
+    const target = mutation.target;
+    if (target && target.nodeType === 1 && target.closest && target.closest("[data-akaire-ui]")) return true;
+    const nodes = Array.from(mutation.addedNodes || []).concat(Array.from(mutation.removedNodes || []));
+    if (!nodes.length) return false;
+    return nodes.every(function (node) {
+      if (!node || node.nodeType !== 1) return true;
+      if (node.matches && node.matches("[data-akaire-ui]")) return true;
+      return !!(node.closest && node.closest("[data-akaire-ui]"));
+    });
+  }
+
+  function stopBodyObserver() {
+    if (!bodyObserver) return;
+    bodyObserver.disconnect();
+    bodyObserver = null;
+  }
+
+  function debounceMutationRender() {
+    if (mutationTimer) window.clearTimeout(mutationTimer);
+    mutationTimer = window.setTimeout(function () {
+      renderAll();
+      retryMissingTargets();
+    }, 200);
+  }
+
+  function startHeadObserver() {
+    if (headObserver || !document.head) return;
+    headObserver = new MutationObserver(function () {
+      debounceRouteRender();
+    });
+    headObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
+  }
+
+  function bindRouteEvents() {
+    window.addEventListener("popstate", debounceRouteRender);
+    window.addEventListener("hashchange", debounceRouteRender);
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        stopBodyObserver();
+        stopPolling();
+      } else {
+        startBodyObserver();
+        pollComments();
+        startPolling();
+        renderAll();
+        retryMissingTargets();
+      }
+      restartHeartbeat();
+    });
+    window.addEventListener("beforeunload", function () {
+      stopBodyObserver();
+      if (headObserver) headObserver.disconnect();
+      if (bodyResizeObserver) bodyResizeObserver.disconnect();
+    });
+  }
+
+  function debounceRouteRender() {
+    window.setTimeout(function () {
+      renderAll();
+      retryMissingTargets();
+    }, 120);
+  }
+
+  function waitForHydration() {
+    return new Promise(function (resolve) {
+      let settled = false;
+      function finish() {
+        if (settled) return;
+        settled = true;
+        if (hydrationTimer) window.clearTimeout(hydrationTimer);
+        resolve();
+      }
+      const localObserver = new MutationObserver(function () {
+        hydrationChanges += 1;
+        if (hydrationChanges > 10) {
+          window.setTimeout(finish, 500);
+          localObserver.disconnect();
+          return;
+        }
+        if (hydrationTimer) window.clearTimeout(hydrationTimer);
+        hydrationTimer = window.setTimeout(function () {
+          localObserver.disconnect();
+          finish();
+        }, 1500);
+      });
+      localObserver.observe(document.body, { childList: true, subtree: true, attributes: true });
+      hydrationTimer = window.setTimeout(function () {
+        localObserver.disconnect();
+        finish();
+      }, 1500);
+    });
+  }
+
+  function retryMissingTargets() {
+    const hasMissing = comments.some(function (comment) {
+      return routeMatches(comment) && !findElementBySelector(comment);
+    });
+    if (!hasMissing) {
+      retryCount = 0;
+      return;
+    }
+    if (retryCount >= 5) return;
+    retryCount += 1;
+    window.setTimeout(function () {
+      renderAll();
+      retryMissingTargets();
+    }, 500);
+  }
+
+  function bindSessionEvents() {
+    postSession(REVIEW_BASE + "/api/session-start");
+    restartHeartbeat();
+    window.addEventListener("pagehide", function () {
+      const payload = JSON.stringify({ tab_id: tabId });
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon(REVIEW_BASE + "/api/session-end", payload);
+      } else {
+        fetch(REVIEW_BASE + "/api/session-end", { method: "POST", body: payload, headers: { "Content-Type": "application/json" }, keepalive: true });
+      }
+    });
+  }
+
+  function restartHeartbeat() {
+    if (heartbeatTimer) window.clearInterval(heartbeatTimer);
+    const interval = document.hidden ? 120000 : 15000;
+    heartbeatTimer = window.setInterval(function () {
+      postSession(REVIEW_BASE + "/api/heartbeat");
+    }, interval);
+  }
+
+  function postSession(path) {
+    fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tab_id: tabId }),
+      keepalive: true
+    }).catch(function () {});
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
+"""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def format_timestamp(value: str) -> str:
+    if not value:
+        return ""
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    return dt.strftime("%Y-%m-%d %H:%M")
+
+
+def make_id(prefix: str, existing: Optional[set[str]] = None) -> str:
+    existing = existing or set()
+    while True:
+        candidate = prefix + "_" + "".join(secrets.choice(ID_ALPHABET) for _ in range(8))
+        if candidate not in existing:
+            return candidate
+
+
+def real_path(path_text: str) -> Path:
+    return Path(os.path.realpath(os.path.expanduser(path_text)))
+
+
+def feedback_path_for(html_path: Path) -> Path:
+    return html_path.with_name(f"{html_path.stem}.feedback.json")
+
+
+def initial_feedback(report: str, report_path: str = "") -> Dict[str, Any]:
+    now = utc_now()
+    return {
+        "version": 1,
+        "report": report,
+        "report_path": report_path,
+        "created_at": now,
+        "updated_at": now,
+        "comments": [],
+    }
+
+
+def normalize_feedback(data: Dict[str, Any], report: str = "", report_path: str = "") -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError("feedback JSON must be an object")
+    if data.get("version") != 1:
+        raise ValueError("unsupported feedback version")
+    raw_comments = data.get("comments")
+    # Drop (not just skip) non-dict comment entries: every downstream consumer
+    # (sorting, filtering, the injected UI) assumes dicts.
+    data["comments"] = [comment for comment in raw_comments if isinstance(comment, dict)] if isinstance(raw_comments, list) else []
+    data.setdefault("report", report)
+    data.setdefault("report_path", report_path)
+    now = utc_now()
+    data.setdefault("created_at", now)
+    data.setdefault("updated_at", now)
+    for comment in data["comments"]:
+        comment.setdefault("route", "/")
+        comment.setdefault("selector", "")
+        comment.setdefault("selected_text", "")
+        comment.setdefault("status", "open")
+        comment.setdefault("author", "user")
+        comment.setdefault("replies", [])
+        if "element_context" not in comment:
+            comment["element_context"] = {}
+        for reply in comment.get("replies", []):
+            if isinstance(reply, dict):
+                reply.setdefault("author", "user")
+                reply.setdefault("body", "")
+                reply.setdefault("created_at", now)
+    return data
+
+
+def read_feedback_file(path: Path, report: str = "", report_path: str = "") -> Dict[str, Any]:
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        data = initial_feedback(report, report_path)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    return normalize_feedback(data, report, report_path)
+
+
+def ensure_private_file(path: Path) -> None:
+    if path.exists():
+        os.chmod(path, 0o600)
+
+
+def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+class FeedbackFileLock:
+    def __init__(self, feedback_path: Path):
+        self.lock_path = feedback_path.with_name(feedback_path.name + ".lock")
+        self.fd: Optional[int] = None
+
+    def __enter__(self) -> "FeedbackFileLock":
+        if fcntl is None and msvcrt is None:
+            return self
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.chmod(self.lock_path, 0o600)
+        except OSError:
+            pass
+        if fcntl is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        else:
+            os.lseek(self.fd, 0, os.SEEK_SET)
+            msvcrt.locking(self.fd, msvcrt.LK_LOCK, 1)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self.fd is None:
+            return
+        try:
+            if fcntl is not None:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                os.lseek(self.fd, 0, os.SEEK_SET)
+                msvcrt.locking(self.fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(self.fd)
+            self.fd = None
+
+
+def locked_feedback_update(path: Path, mutate: Any) -> Any:
+    with FeedbackFileLock(path):
+        data = read_feedback_file(path)
+        result = mutate(data)
+        save_feedback(path, data)
+    return result
+
+
+def comment_id_set(data: Dict[str, Any]) -> set[str]:
+    return {str(comment.get("id")) for comment in data.get("comments", []) if isinstance(comment, dict)}
+
+
+def reply_id_set(comment: Dict[str, Any]) -> set[str]:
+    return {str(reply.get("id")) for reply in comment.get("replies", []) if isinstance(reply, dict)}
+
+
+def find_comment(data: Dict[str, Any], comment_id: str) -> Dict[str, Any]:
+    for comment in data.get("comments", []):
+        if isinstance(comment, dict) and comment.get("id") == comment_id:
+            return comment
+    raise KeyError(f"comment not found: {comment_id}")
+
+
+def find_reply(comment: Dict[str, Any], reply_id: str) -> Dict[str, Any]:
+    for reply in comment.get("replies", []):
+        if isinstance(reply, dict) and reply.get("id") == reply_id:
+            return reply
+    raise KeyError(f"reply not found: {reply_id}")
+
+
+def filtered_data(data: Dict[str, Any], status: str) -> Dict[str, Any]:
+    result = copy.deepcopy(data)
+    if status != "all":
+        result["comments"] = [comment for comment in result.get("comments", []) if comment.get("status") == status]
+    result["comments"].sort(key=lambda item: str(item.get("created_at", "")))
+    return result
+
+
+MARKDOWN_LINE_START_RE = re.compile(r"^(\s{0,3})(#{1,6}(?=\s|$)|>|[-+*](?=\s|$)|\d+[.)](?=\s|$)|`{3,}|~{3,})")
+MARKDOWN_HRULE_RE = re.compile(r"^(\s{0,3})([-*_])(?:\s*\2){2,}\s*$")
+
+
+def escape_markdown_line_start(line: str) -> str:
+    if MARKDOWN_HRULE_RE.fullmatch(line):
+        prefix_len = len(line) - len(line.lstrip())
+        return line[:prefix_len] + "\\" + line[prefix_len:]
+    return MARKDOWN_LINE_START_RE.sub(lambda match: match.group(1) + "\\" + match.group(2), line, count=1)
+
+
+def escape_markdown_text(value: Any) -> str:
+    text = html.escape(str(value), quote=False).replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("`", "\\`")
+    text = re.sub(r"!\[", r"\\![", text)
+    return "\n".join(escape_markdown_line_start(line) for line in text.split("\n"))
+
+
+def escape_markdown_inline(value: Any) -> str:
+    return " ".join(escape_markdown_text(value).splitlines())
+
+
+def markdown_quote(value: Any) -> str:
+    text = escape_markdown_text(value)
+    if not text:
+        return "> "
+    return "\n".join(f"> {line}" if line else ">" for line in text.split("\n"))
+
+
+def save_feedback(path: Path, data: Dict[str, Any]) -> None:
+    data["updated_at"] = utc_now()
+    atomic_write_json(path, data)
+
+
+class FeedbackStore:
+    def __init__(self, feedback_path: Path, report: str = "", report_path: str = ""):
+        self.feedback_path = Path(os.path.realpath(feedback_path))
+        self.report = report
+        self.report_path = report_path
+        self.lock = threading.RLock()
+        self.data = initial_feedback(report, report_path)
+        self.mtime_ns: Optional[int] = None
+        with self.lock, FeedbackFileLock(self.feedback_path):
+            self._load_locked()
+            if not self.feedback_path.exists():
+                self._save_locked()
+            else:
+                ensure_private_file(self.feedback_path)
+
+    def _load_locked(self) -> None:
+        if self.feedback_path.exists():
+            self.data = read_feedback_file(self.feedback_path, self.report, self.report_path)
+            self.mtime_ns = self.feedback_path.stat().st_mtime_ns
+
+    def _reload_if_changed_locked(self) -> None:
+        if not self.feedback_path.exists():
+            return
+        current_mtime = self.feedback_path.stat().st_mtime_ns
+        if self.mtime_ns != current_mtime:
+            self.data = read_feedback_file(self.feedback_path, self.report, self.report_path)
+            self.mtime_ns = current_mtime
+
+    def _save_locked(self) -> None:
+        save_feedback(self.feedback_path, self.data)
+        self.mtime_ns = self.feedback_path.stat().st_mtime_ns
+
+    def all_comments(self) -> List[Dict[str, Any]]:
+        with self.lock:
+            self._reload_if_changed_locked()
+            return copy.deepcopy(self.data.get("comments", []))
+
+    def all_data(self) -> Dict[str, Any]:
+        with self.lock:
+            self._reload_if_changed_locked()
+            return copy.deepcopy(self.data)
+
+    def add_comment(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        with self.lock, FeedbackFileLock(self.feedback_path):
+            self._reload_if_changed_locked()
+            body = str(payload.get("body", "")).strip()
+            selector = str(payload.get("selector", "")).strip()
+            if not selector:
+                raise ValueError("selector is required")
+            if not body:
+                raise ValueError("body is required")
+            now = utc_now()
+            context = payload.get("element_context") if isinstance(payload.get("element_context"), dict) else {}
+            comment = {
+                "id": make_id("c", comment_id_set(self.data)),
+                "route": str(payload.get("route") or "/"),
+                "selector": selector,
+                "selected_text": str(payload.get("selected_text", "")).strip(),
+                "body": body,
+                "status": "open",
+                "author": str(payload.get("author") or "user"),
+                "created_at": now,
+                "updated_at": now,
+                "replies": [],
+                "element_context": copy.deepcopy(context),
+            }
+            if comment["author"] not in {"user", "claude"}:
+                comment["author"] = "user"
+            self.data["comments"].append(comment)
+            self._save_locked()
+            return copy.deepcopy(comment)
+
+    def update_comment(self, comment_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        with self.lock, FeedbackFileLock(self.feedback_path):
+            self._reload_if_changed_locked()
+            comment = find_comment(self.data, comment_id)
+            if "body" in payload:
+                body = str(payload.get("body", "")).strip()
+                if not body:
+                    raise ValueError("body is required")
+                comment["body"] = body
+            if "selected_text" in payload:
+                comment["selected_text"] = str(payload.get("selected_text", "")).strip()
+            if "status" in payload:
+                status = str(payload.get("status"))
+                if status not in {"open", "resolved"}:
+                    raise ValueError("status must be open or resolved")
+                comment["status"] = status
+            if "element_context" in payload and isinstance(payload.get("element_context"), dict):
+                comment["element_context"] = copy.deepcopy(payload["element_context"])
+            comment["updated_at"] = utc_now()
+            self._save_locked()
+            return copy.deepcopy(comment)
+
+    def delete_comment(self, comment_id: str) -> List[Dict[str, Any]]:
+        with self.lock, FeedbackFileLock(self.feedback_path):
+            self._reload_if_changed_locked()
+            before = len(self.data.get("comments", []))
+            self.data["comments"] = [item for item in self.data.get("comments", []) if item.get("id") != comment_id]
+            if len(self.data["comments"]) == before:
+                raise KeyError(f"comment not found: {comment_id}")
+            self._save_locked()
+            return copy.deepcopy(self.data["comments"])
+
+    def add_reply(self, comment_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        with self.lock, FeedbackFileLock(self.feedback_path):
+            self._reload_if_changed_locked()
+            comment = find_comment(self.data, comment_id)
+            body = str(payload.get("body", "")).strip()
+            if not body:
+                raise ValueError("body is required")
+            author = str(payload.get("author") or "user")
+            if author not in {"user", "claude"}:
+                author = "user"
+            reply = {
+                "id": make_id("r", reply_id_set(comment)),
+                "author": author,
+                "body": body,
+                "created_at": utc_now(),
+            }
+            comment.setdefault("replies", []).append(reply)
+            comment["updated_at"] = utc_now()
+            self._save_locked()
+            return copy.deepcopy(comment)
+
+    def update_reply(self, comment_id: str, reply_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        with self.lock, FeedbackFileLock(self.feedback_path):
+            self._reload_if_changed_locked()
+            comment = find_comment(self.data, comment_id)
+            reply = find_reply(comment, reply_id)
+            body = str(payload.get("body", "")).strip()
+            if not body:
+                raise ValueError("body is required")
+            reply["body"] = body
+            comment["updated_at"] = utc_now()
+            self._save_locked()
+            return copy.deepcopy(comment)
+
+    def delete_reply(self, comment_id: str, reply_id: str) -> Dict[str, Any]:
+        with self.lock, FeedbackFileLock(self.feedback_path):
+            self._reload_if_changed_locked()
+            comment = find_comment(self.data, comment_id)
+            before = len(comment.get("replies", []))
+            comment["replies"] = [reply for reply in comment.get("replies", []) if reply.get("id") != reply_id]
+            if len(comment["replies"]) == before:
+                raise KeyError(f"reply not found: {reply_id}")
+            comment["updated_at"] = utc_now()
+            self._save_locked()
+            return copy.deepcopy(comment)
+
+
+class AutoShutdownState:
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+        self.lock = threading.RLock()
+        self.tabs: Dict[str, float] = {}
+        self.seen_tab = False
+        self.timer: Optional[threading.Timer] = None
+        self.server: Optional[ThreadingHTTPServer] = None
+        self.stop_event = threading.Event()
+        # time.monotonic() (not time.time()): wall-clock idle math counts machine
+        # sleep, which made every tab look stale right after wake and raced the
+        # browser's first re-heartbeat.
+        self.started = time.monotonic()
+
+    def attach(self, server: ThreadingHTTPServer) -> None:
+        self.server = server
+        if self.enabled:
+            thread = threading.Thread(target=self._idle_sweep, daemon=True)
+            thread.start()
+
+    def touch(self, tab_id: str) -> None:
+        if not self.enabled or not tab_id:
+            return
+        with self.lock:
+            self.seen_tab = True
+            self.tabs[tab_id] = time.monotonic()
+            if self.timer:
+                self.timer.cancel()
+                self.timer = None
+
+    def end(self, tab_id: str) -> None:
+        if not self.enabled or not tab_id:
+            return
+        with self.lock:
+            self.tabs.pop(tab_id, None)
+            if self.seen_tab and not self.tabs:
+                self._schedule_shutdown_locked("all tabs closed")
+
+    def _schedule_shutdown_locked(self, reason: str) -> None:
+        if self.timer:
+            self.timer.cancel()
+        self.timer = threading.Timer(AUTO_SHUTDOWN_GRACE_SECONDS, self._shutdown, args=(reason,))
+        self.timer.daemon = True
+        self.timer.start()
+
+    def _shutdown(self, reason: str) -> None:
+        sys.stderr.write(f"[akaire] {reason}; shutting down\n")
+        sys.stderr.flush()
+        self.stop_event.set()
+        if self.server is not None:
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+    def _idle_sweep(self) -> None:
+        while not self.stop_event.wait(HEARTBEAT_SWEEP_SECONDS):
+            with self.lock:
+                now = time.monotonic()
+                if not self.seen_tab:
+                    # The browser never ran session-start (CSP block, tab closed
+                    # before load, ...); the review loop cannot happen, so do not
+                    # linger as an orphan process.
+                    if now - self.started > IDLE_TIMEOUT_SECONDS:
+                        self._shutdown("no browser session started")
+                        return
+                    continue
+                if not self.tabs:
+                    continue
+                stale = [tab_id for tab_id, seen in self.tabs.items() if now - seen > IDLE_TIMEOUT_SECONDS]
+                for tab_id in stale:
+                    self.tabs.pop(tab_id, None)
+                if self.seen_tab and not self.tabs:
+                    self._schedule_shutdown_locked("all tabs idle")
+
+
+DENIED_ASSET_SUFFIXES = {".env", ".pem", ".key", ".p12", ".pfx"}
+
+
+def is_denied_asset(relative: Path) -> bool:
+    if any(part.startswith(".") for part in relative.parts):
+        return True
+    return relative.suffix.lower() in DENIED_ASSET_SUFFIXES
+
+
+def review_subpath(path: str) -> Optional[str]:
+    if path == REVIEW_PATH_PREFIX:
+        return ""
+    if path.startswith(REVIEW_PATH_PREFIX + "/"):
+        return path[len(REVIEW_PATH_PREFIX):]
+    return None
+
+
+def safe_header_value(value: str) -> str:
+    text = str(value)
+    if "\r" in text or "\n" in text or "\x00" in text:
+        raise ValueError("invalid header value")
+    return text
+
+
+def is_loopback_bind(bind: str) -> bool:
+    host = bind.strip().strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def warn_non_loopback_bind(bind: str, proxy: bool = False) -> None:
+    if is_loopback_bind(bind):
+        return
+    exposure = "read/write comments"
+    if proxy:
+        exposure += " and reach the upstream dev server"
+    print(
+        f"WARNING: akaire is bound to {bind} without authentication; "
+        f"hosts on the same network can {exposure}. Use only on trusted networks.",
+        file=sys.stderr,
+    )
+
+
+def is_allowed_host(host: str, bind: str) -> bool:
+    if not host:
+        return False
+    if LOCAL_HOST_RE.fullmatch(host):
+        return True
+    if bind == "0.0.0.0":
+        name = host.rsplit(":", 1)[0]
+        try:
+            ip = ipaddress.ip_address(name.strip("[]"))
+        except ValueError:
+            return False
+        return ip.is_private and not ip.is_loopback and not ip.is_link_local
+    return False
+
+
+def is_allowed_origin(origin: str, bind: str) -> bool:
+    if not origin:
+        return True
+    if LOCAL_ORIGIN_RE.fullmatch(origin):
+        return True
+    if bind == "0.0.0.0":
+        parsed = urllib.parse.urlsplit(origin)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return False
+        try:
+            ip = ipaddress.ip_address(parsed.hostname)
+        except ValueError:
+            return False
+        return ip.is_private and not ip.is_loopback and not ip.is_link_local
+    return False
+
+
+def patch_csp_value(csp: str, nonce: str) -> Tuple[str, bool]:
+    if not csp:
+        return csp, False
+    parts = [part.strip() for part in csp.split(";")]
+    patched: List[str] = []
+    saw_script = False
+    saw_style = False
+    script_ok = True
+    style_ok = True
+    default_tokens: Optional[List[str]] = None
+    for part in parts:
+        if not part:
+            continue
+        tokens = part.split()
+        name = tokens[0].lower()
+        if name == "default-src" and default_tokens is None:
+            default_tokens = tokens[1:]
+            patched.append(part)
+        elif name == "script-src":
+            saw_script = True
+            if "'none'" in tokens:
+                script_ok = False
+            elif "'unsafe-inline'" in tokens:
+                # Already permits our injected inline <script> as-is. Adding a
+                # nonce-source here would make browsers ignore 'unsafe-inline'
+                # (CSP nonce/hash presence disables the unsafe-inline fallback),
+                # breaking any of the host page's own un-nonced inline scripts.
+                pass
+            elif f"'nonce-{nonce}'" not in tokens:
+                tokens.append(f"'nonce-{nonce}'")
+            patched.append(" ".join(tokens))
+        elif name == "style-src":
+            saw_style = True
+            if "'none'" in tokens:
+                style_ok = False
+            elif "'unsafe-inline'" in tokens:
+                # Same reasoning as script-src above, for inline <style>.
+                pass
+            elif f"'nonce-{nonce}'" not in tokens:
+                tokens.append(f"'nonce-{nonce}'")
+            patched.append(" ".join(tokens))
+        else:
+            patched.append(part)
+    if default_tokens is not None and "'unsafe-inline'" not in default_tokens:
+        # Without an explicit directive the default-src fallback governs inline
+        # script/style; add one that keeps the original sources ('none' cannot be
+        # combined with other sources, so it is dropped) plus our nonce. When the
+        # fallback already grants 'unsafe-inline', adding a nonce-source would
+        # disable it and break the host page's own inline code.
+        fallback = [token for token in default_tokens if token != "'none'"]
+        if not saw_script:
+            patched.append(" ".join(["script-src"] + fallback + [f"'nonce-{nonce}'"]))
+        if not saw_style:
+            patched.append(" ".join(["style-src"] + fallback + [f"'nonce-{nonce}'"]))
+    return "; ".join(patched), script_ok and style_ok
+
+
+def patch_meta_csp(html_text: str, nonce: str) -> Tuple[str, bool]:
+    warning = False
+
+    def repl(match: re.Match[str]) -> str:
+        nonlocal warning
+        tag = match.group(0)
+        content_match = re.search(r'content=(["\'])(.*?)\1', tag, flags=re.IGNORECASE | re.DOTALL)
+        if not content_match:
+            warning = True
+            return tag
+        patched, ok = patch_csp_value(content_match.group(2), nonce)
+        if not ok:
+            warning = True
+        start, end = content_match.span(2)
+        return tag[:start] + patched + tag[end:]
+
+    pattern = re.compile(r'<meta\b[^>]*http-equiv=(["\'])Content-Security-Policy\1[^>]*>', re.IGNORECASE)
+    return pattern.sub(repl, html_text), warning
+
+
+CONTENT_TYPE_CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?[^\"';\s>]+[\"']?", re.IGNORECASE)
+META_CHARSET_RE = re.compile(r"(<meta\b[^>]*\bcharset\s*=\s*[\"']?)([^\"'\s;/>]+)", re.IGNORECASE)
+
+
+def force_utf8_content_type(value: str) -> str:
+    if CONTENT_TYPE_CHARSET_RE.search(value):
+        return CONTENT_TYPE_CHARSET_RE.sub("charset=utf-8", value)
+    return value.rstrip().rstrip(";") + "; charset=utf-8"
+
+
+def force_utf8_meta_charset(html_text: str) -> str:
+    # Covers both <meta charset=...> and <meta http-equiv="Content-Type"
+    # content="text/html; charset=...">.
+    return META_CHARSET_RE.sub(lambda match: match.group(1) + "utf-8", html_text)
+
+
+def inject_assets(html_text: str, nonce: Optional[str] = None, csp_warning: bool = False) -> Tuple[str, str, bool]:
+    nonce = nonce or secrets.token_urlsafe(16)
+    html_text, meta_warning = patch_meta_csp(html_text, nonce)
+    warning = csp_warning or meta_warning
+    banner = (
+        '<div id="akaire-csp-banner" data-akaire-ui="1">'
+        "このページのCSPによりレビューUIが制限されている可能性があります"
+        "</div>\n"
+        if warning
+        else ""
+    )
+    bundle = (
+        "\n<!-- akaire injected assets -->\n"
+        f'<style id="akaire-style" nonce="{nonce}">\n'
+        + CSS
+        + "\n</style>\n"
+        + banner
+        + f'<script id="akaire-script" nonce="{nonce}">\n'
+        + JS
+        + "\n</script>\n"
+    )
+    body_match = re.search(r"</body\s*>", html_text, flags=re.IGNORECASE)
+    if body_match:
+        return html_text[: body_match.start()] + bundle + html_text[body_match.start() :], nonce, warning
+    html_match = re.search(r"</html\s*>", html_text, flags=re.IGNORECASE)
+    if html_match:
+        return html_text[: html_match.start()] + bundle + html_text[html_match.start() :], nonce, warning
+    return html_text + bundle, nonce, warning
+
+
+class ProxyBodyReader:
+    def __init__(self, source: Any, remaining: int):
+        self._source = source
+        self._remaining = remaining
+
+    def read(self, size: int = -1) -> bytes:
+        if self._remaining <= 0:
+            return b""
+        if size is None or size < 0 or size > self._remaining:
+            size = self._remaining
+        chunk = self._source.read(size)
+        self._remaining -= len(chunk)
+        return chunk
+
+
+def rewrite_proxy_location(location: str, target: "ProxyTarget", listen_port: int) -> str:
+    parsed = urllib.parse.urlsplit(location)
+    if not parsed.scheme or parsed.hostname is None:
+        return location
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return location
+    default_port = 443 if scheme == "https" else 80
+    port = parsed.port or default_port
+    if scheme != target.scheme or parsed.hostname != target.hostname.lower() or port != target.port:
+        return location
+    rest = parsed.path or "/"
+    if parsed.query:
+        rest += "?" + parsed.query
+    if parsed.fragment:
+        rest += "#" + parsed.fragment
+    return f"http://localhost:{listen_port}{rest}"
+
+
+def sanitize_set_cookie(value: str) -> str:
+    segments = [segment.strip() for segment in value.split(";")]
+    if not segments:
+        return value
+    cookie_pair = segments[0]
+    attrs: List[str] = []
+    dropped_secure = False
+    samesite_none_index: Optional[int] = None
+    for segment in segments[1:]:
+        if not segment:
+            continue
+        name = segment.split("=", 1)[0].strip().lower()
+        if name == "secure":
+            dropped_secure = True
+            continue
+        if name == "domain":
+            continue
+        if name == "samesite" and segment.split("=", 1)[-1].strip().lower() == "none":
+            samesite_none_index = len(attrs)
+        attrs.append(segment)
+    if dropped_secure and samesite_none_index is not None:
+        attrs[samesite_none_index] = "SameSite=Lax"
+    return "; ".join([cookie_pair] + attrs)
+
+
+def stream_response_body(response: http.client.HTTPResponse) -> Iterable[bytes]:
+    fp = response.fp
+    if response.chunked:
+        while True:
+            size_line = fp.readline()
+            if not size_line:
+                return
+            try:
+                size = int(size_line.split(b";", 1)[0].strip(), 16)
+            except ValueError:
+                return
+            if size == 0:
+                while True:
+                    trailer = fp.readline()
+                    if trailer in (b"", b"\r\n", b"\n"):
+                        break
+                return
+            remaining = size
+            while remaining > 0:
+                chunk = fp.read1(min(remaining, 65536))
+                if not chunk:
+                    return
+                remaining -= len(chunk)
+                yield chunk
+            fp.readline()
+    elif response.length is None:
+        while True:
+            chunk = fp.read1(65536)
+            if not chunk:
+                return
+            yield chunk
+    else:
+        remaining = response.length
+        while remaining > 0:
+            chunk = fp.read1(min(remaining, 65536))
+            if not chunk:
+                return
+            remaining -= len(chunk)
+            yield chunk
+
+
+class SecureHandler(BaseHTTPRequestHandler):
+    bind_host = DEFAULT_BIND
+    store: FeedbackStore
+    html_root: Optional[Path] = None
+    html_path: Optional[Path] = None
+    shutdown_state: AutoShutdownState
+    proxy_target: Optional["ProxyTarget"] = None
+    server_version = f"akaire/{VERSION}"
+    warned_encoded_html = False
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except ValueError:
+            try:
+                self.send_error_json(500, "invalid response header")
+            except Exception:
+                pass
+
+    def _preflight(self) -> bool:
+        if self.path.startswith("//"):
+            self.send_error_json(400, "invalid path")
+            return False
+        if not is_allowed_host(self.headers.get("Host", ""), self.bind_host):
+            self.send_error_json(421, "host not allowed")
+            return False
+        origin = self.headers.get("Origin", "")
+        if (
+            self.command in STATE_CHANGING_METHODS
+            and not origin
+            and review_subpath(urllib.parse.urlsplit(self.path).path) is not None
+        ):
+            # Browser fetch/sendBeacon from the injected UI includes Origin; non-browser writes belong on the CLI.
+            self.send_error_json(403, ORIGIN_REQUIRED_MESSAGE)
+            return False
+        if origin and not is_allowed_origin(origin, self.bind_host):
+            self.send_error_json(403, "origin not allowed")
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        if not self._preflight():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        sub = review_subpath(parsed.path)
+        if sub is not None:
+            if sub == "/api/comments":
+                self.send_json(self.store.all_comments(), cache=False)
+            else:
+                self.send_error_json(404, "not found")
+            return
+        if parsed.path == "/" and self.html_path is not None:
+            self.send_html()
+        elif self.proxy_target is not None:
+            self.proxy_request()
+        else:
+            self.send_asset(parsed.path)
+
+    def do_POST(self) -> None:
+        if not self._preflight():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        sub = review_subpath(parsed.path)
+        if sub is None:
+            if self.proxy_target is not None:
+                self.proxy_request()
+                return
+            if self.read_raw_body() is None:
+                return
+            self.send_error_json(404, "not found")
+            return
+        if sub in {"/api/session-start", "/api/heartbeat", "/api/session-end"}:
+            self.handle_session(sub)
+            return
+        payload = self.read_json_body()
+        if payload is None:
+            return
+        try:
+            if sub == "/api/comments":
+                self.send_json(self.store.add_comment(payload), 201, cache=False)
+                return
+            match = re.fullmatch(r"/api/comments/([^/]+)/replies", sub)
+            if match:
+                self.send_json(self.store.add_reply(urllib.parse.unquote(match.group(1)), payload), 201, cache=False)
+                return
+            self.send_error_json(404, "not found")
+        except ValueError as exc:
+            self.send_error_json(400, str(exc))
+        except KeyError as exc:
+            self.send_error_json(404, str(exc))
+
+    def do_PATCH(self) -> None:
+        if not self._preflight():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        sub = review_subpath(parsed.path)
+        if sub is None:
+            if self.proxy_target is not None:
+                self.proxy_request()
+                return
+            if self.read_raw_body() is None:
+                return
+            self.send_error_json(404, "not found")
+            return
+        payload = self.read_json_body()
+        if payload is None:
+            return
+        try:
+            match = re.fullmatch(r"/api/comments/([^/]+)", sub)
+            if match:
+                self.send_json(self.store.update_comment(urllib.parse.unquote(match.group(1)), payload), cache=False)
+                return
+            match = re.fullmatch(r"/api/comments/([^/]+)/replies/([^/]+)", sub)
+            if match:
+                self.send_json(
+                    self.store.update_reply(urllib.parse.unquote(match.group(1)), urllib.parse.unquote(match.group(2)), payload),
+                    cache=False,
+                )
+                return
+            self.send_error_json(404, "not found")
+        except ValueError as exc:
+            self.send_error_json(400, str(exc))
+        except KeyError as exc:
+            self.send_error_json(404, str(exc))
+
+    def do_PUT(self) -> None:
+        if not self._preflight():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        sub = review_subpath(parsed.path)
+        if sub is None and self.proxy_target is not None:
+            self.proxy_request()
+            return
+        if self.read_raw_body() is None:
+            return
+        self.send_error_json(405, "method not allowed")
+
+    def do_HEAD(self) -> None:
+        if not self._preflight():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        if review_subpath(parsed.path) is None and self.proxy_target is not None:
+            self.proxy_request()
+            return
+        self.send_error(501, "Unsupported method (%r)" % self.command)
+
+    def do_DELETE(self) -> None:
+        if not self._preflight():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        sub = review_subpath(parsed.path)
+        if sub is None:
+            if self.proxy_target is not None:
+                self.proxy_request()
+            else:
+                self.send_error_json(404, "not found")
+            return
+        try:
+            match = re.fullmatch(r"/api/comments/([^/]+)", sub)
+            if match:
+                self.send_json(self.store.delete_comment(urllib.parse.unquote(match.group(1))), cache=False)
+                return
+            match = re.fullmatch(r"/api/comments/([^/]+)/replies/([^/]+)", sub)
+            if match:
+                self.send_json(
+                    self.store.delete_reply(urllib.parse.unquote(match.group(1)), urllib.parse.unquote(match.group(2))),
+                    cache=False,
+                )
+                return
+            self.send_error_json(404, "not found")
+        except KeyError as exc:
+            self.send_error_json(404, str(exc))
+
+    def do_OPTIONS(self) -> None:
+        if not self._preflight():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        if review_subpath(parsed.path) is None and self.proxy_target is not None:
+            self.proxy_request()
+            return
+        self.send_response(204)
+        self.send_common_headers(cache=False)
+        self.send_header("Allow", "GET, POST, PATCH, DELETE, OPTIONS")
+        self.end_headers()
+
+    def handle_session(self, path: str) -> None:
+        # Trust boundary: this local tool has no authentication; while bound to
+        # localhost, every process on the same host can call these APIs.
+        payload = self.read_json_body(allow_empty=True) or {}
+        tab_id = str(payload.get("tab_id") or payload.get("tabId") or "")
+        if path == "/api/session-end":
+            self.shutdown_state.end(tab_id)
+        else:
+            self.shutdown_state.touch(tab_id)
+        self.send_json({"ok": True}, cache=False)
+
+    def send_html(self) -> None:
+        assert self.html_path is not None
+        try:
+            html_text = self.html_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            html_text = self.html_path.read_text(encoding="utf-8", errors="replace")
+        payload_text, nonce, _ = inject_assets(html_text)
+        payload = payload_text.encode("utf-8")
+        self.send_response(200)
+        self.send_common_headers(html_page=True)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def send_asset(self, request_path: str) -> None:
+        if self.html_root is None:
+            self.send_error_json(404, "not found")
+            return
+        decoded = urllib.parse.unquote(request_path).lstrip("/")
+        candidate = Path(os.path.realpath(self.html_root / decoded))
+        if os.path.commonpath([str(self.html_root), str(candidate)]) != str(self.html_root):
+            self.send_error_json(403, "forbidden")
+            return
+        if is_denied_asset(candidate.relative_to(self.html_root)):
+            # 404 (not 403) so denied paths are indistinguishable from missing ones.
+            self.send_error_json(404, "not found")
+            return
+        if not candidate.is_file():
+            self.send_error_json(404, "not found")
+            return
+        content_type = mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
+        data = candidate.read_bytes()
+        self.send_response(200)
+        self.send_common_headers()
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def proxy_request(self) -> None:
+        assert self.proxy_target is not None
+        if self.headers.get("Upgrade", "").lower() == "websocket":
+            self.proxy_websocket()
+            return
+        raw_length = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_length)
+        except ValueError:
+            self.send_error_json(400, "invalid Content-Length")
+            return
+        if length < 0:
+            self.send_error_json(400, "invalid Content-Length")
+            return
+        target = self.proxy_target
+        path = target.path_for(self.path)
+        conn = target.connection()
+        headers = self.proxy_headers(target)
+        body: Any = b""
+        if length:
+            headers["Content-Length"] = str(length)
+            body = ProxyBodyReader(self.rfile, length)
+        try:
+            conn.request(self.command, path, body=body, headers=headers)
+            response = conn.getresponse()
+        except OSError as exc:
+            conn.close()
+            self.send_error_json(502, f"proxy error: {exc}")
+            return
+        response_headers = [(key, value) for key, value in response.getheaders() if key.lower() not in HOP_BY_HOP_HEADERS]
+        content_type = dict((k.lower(), v) for k, v in response_headers).get("content-type", "")
+        content_encoding = dict((k.lower(), v) for k, v in response_headers).get("content-encoding", "")
+        is_html_response = "text/html" in content_type.lower() and not content_encoding
+        should_inject_html = self.command != "HEAD" and is_html_response and self.should_inject_html_response()
+        if (
+            self.command != "HEAD"
+            and "text/html" in content_type.lower()
+            and content_encoding
+            and self.should_inject_html_response()
+            and not SecureHandler.warned_encoded_html
+        ):
+            SecureHandler.warned_encoded_html = True
+            sys.stderr.write(
+                f"[akaire] upstream returned Content-Encoding: {content_encoding} for an HTML page "
+                "despite Accept-Encoding: identity; the review UI cannot be injected into compressed "
+                "responses and this page is passed through unchanged\n"
+            )
+            sys.stderr.flush()
+
+        listen_port = self.server.server_port
+        rewritten_headers = []
+        for key, value in response_headers:
+            lower = key.lower()
+            if lower == "location":
+                value = rewrite_proxy_location(value, target, listen_port)
+            elif lower == "set-cookie":
+                value = sanitize_set_cookie(value)
+            rewritten_headers.append((key, value))
+        response_headers = rewritten_headers
+
+        if should_inject_html:
+            try:
+                data = response.read()
+            except OSError as exc:
+                conn.close()
+                self.send_error_json(502, f"proxy error: {exc}")
+                return
+            conn.close()
+            text = data.decode(response.headers.get_content_charset() or "utf-8", errors="replace")
+            csp = dict((k.lower(), v) for k, v in response_headers).get("content-security-policy", "")
+            nonce = secrets.token_urlsafe(16)
+            csp_warning = False
+            if csp:
+                patched, ok = patch_csp_value(csp, nonce)
+                csp_warning = not ok
+                response_headers = [
+                    (k, patched if k.lower() == "content-security-policy" else v) for k, v in response_headers
+                ]
+            text, _, csp_warning = inject_assets(text, nonce, csp_warning)
+            # The body was re-encoded to UTF-8 above; leaving the upstream charset
+            # in the header/meta would garble non-UTF-8 (e.g. Shift_JIS) pages.
+            text = force_utf8_meta_charset(text)
+            data = text.encode("utf-8")
+            response_headers = [
+                (k, force_utf8_content_type(v) if k.lower() == "content-type" else v)
+                for k, v in response_headers
+                if k.lower() not in {"cache-control", "content-length"}
+            ]
+            response_headers.append(("Content-Length", str(len(data))))
+            try:
+                reason = safe_header_value(response.reason)
+            except ValueError:
+                reason = ""
+            self.send_response(response.status, reason)
+            self.send_common_headers(cache=False, html_page=True)
+            for key, value in response_headers:
+                if key.lower() in ("x-content-type-options", "x-frame-options"):
+                    continue
+                try:
+                    self.send_header(key, safe_header_value(value))
+                except ValueError:
+                    continue
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        try:
+            reason = safe_header_value(response.reason)
+        except ValueError:
+            reason = ""
+        self.send_response(response.status, reason)
+        self.send_common_headers(cache=True, html_page=False)
+        for key, value in response_headers:
+            if key.lower() == "x-content-type-options":
+                continue
+            try:
+                self.send_header(key, safe_header_value(value))
+            except ValueError:
+                continue
+        self.end_headers()
+        if self.command == "HEAD":
+            conn.close()
+            return
+        # conn.sock is None here whenever the upstream response is connection-close
+        # (getresponse() hands socket ownership to response.fp in that case), so reach
+        # the live socket through the buffered reader instead.
+        response.fp.raw._sock.settimeout(None)
+        try:
+            for chunk in stream_response_body(response):
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            conn.close()
+
+    def should_inject_html_response(self) -> bool:
+        fetch_dest = self.headers.get("Sec-Fetch-Dest", "").strip().lower()
+        return not fetch_dest or fetch_dest == "document"
+
+    def proxy_websocket(self) -> None:
+        assert self.proxy_target is not None
+        target = self.proxy_target
+        raw_socket = socket.create_connection((target.pinned_ip, target.port), timeout=30)
+        if target.scheme == "https":
+            upstream = ssl.create_default_context().wrap_socket(raw_socket, server_hostname=target.hostname)
+        else:
+            upstream = raw_socket
+        request_path = target.path_for(self.path)
+        lines = [f"{self.command} {request_path} HTTP/1.1"]
+        for key, value in self.headers.items():
+            if key.lower() == "host":
+                value = target.host_header
+            lines.append(f"{key}: {safe_header_value(value)}")
+        raw = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1")
+        upstream.sendall(raw)
+
+        def relay(src: socket.socket, dst: socket.socket) -> None:
+            try:
+                while True:
+                    chunk = src.recv(65536)
+                    if not chunk:
+                        break
+                    dst.sendall(chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        client = self.connection
+        t1 = threading.Thread(target=relay, args=(upstream, client), daemon=True)
+        t2 = threading.Thread(target=relay, args=(client, upstream), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+    def proxy_headers(self, target: "ProxyTarget") -> Dict[str, str]:
+        headers: Dict[str, str] = {}
+        for key, value in self.headers.items():
+            lower = key.lower()
+            if lower in HOP_BY_HOP_HEADERS or lower in {"host", "content-length", "accept-encoding"}:
+                continue
+            headers[key] = value
+        headers["Host"] = target.host_header
+        headers["Accept-Encoding"] = "identity"
+        return headers
+
+    def read_raw_body(self) -> Optional[bytes]:
+        raw_length = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_length)
+        except ValueError:
+            self.send_error_json(400, "invalid Content-Length")
+            return None
+        if length > MAX_BODY_BYTES:
+            self.send_error_json(413, "request body too large")
+            return None
+        return self.rfile.read(length) if length else b""
+
+    def read_json_body(self, allow_empty: bool = False) -> Optional[Dict[str, Any]]:
+        raw = self.read_raw_body()
+        if raw is None:
+            return None
+        if not raw and allow_empty:
+            return {}
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except json.JSONDecodeError as exc:
+            self.send_error_json(400, f"invalid JSON: {exc}")
+            return None
+        if not isinstance(payload, dict):
+            self.send_error_json(400, "JSON body must be an object")
+            return None
+        return payload
+
+    def send_common_headers(self, cache: bool = True, html_page: bool = False) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if html_page:
+            self.send_header("X-Frame-Options", "DENY")
+        if not cache:
+            self.send_header("Cache-Control", "no-store")
+        origin = self.headers.get("Origin", "")
+        if origin and is_allowed_origin(origin, self.bind_host):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def send_header(self, keyword: str, value: str) -> None:
+        super().send_header(keyword, safe_header_value(value))
+
+    def send_json(self, data: Any, status: int = 200, cache: bool = True) -> None:
+        payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        self.send_response(status)
+        self.send_common_headers(cache=cache)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def send_error_json(self, status: int, message: str) -> None:
+        self.send_json({"error": message}, status, cache=False)
+
+
+class IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+    def server_bind(self) -> None:
+        try:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        except OSError:
+            pass
+        super().server_bind()
+
+
+class ProxyTarget:
+    def __init__(self, url: str, allow_remote: bool):
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError("proxy target scheme must be http or https")
+        if not parsed.hostname:
+            raise ValueError("proxy target host is required")
+        self.original_url = url
+        self.scheme = parsed.scheme
+        self.hostname = parsed.hostname
+        self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self.initial_request_target = self._initial_request_target(parsed)
+        self.has_initial_route = self.initial_request_target != "/"
+        self.pinned_ip = resolve_and_validate_target(self.hostname, allow_remote)
+        host = self.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        default_port = 443 if self.scheme == "https" else 80
+        self.host_header = host if self.port == default_port else f"{host}:{self.port}"
+        self.origin_url = f"{self.scheme}://{self.host_header}"
+
+    def _initial_request_target(self, parsed: urllib.parse.SplitResult) -> str:
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        if parsed.fragment:
+            path += "#" + parsed.fragment
+        return path
+
+    def path_for(self, request_target: str) -> str:
+        parsed = urllib.parse.urlsplit(request_target)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        return path
+
+    def connection(self) -> http.client.HTTPConnection:
+        if self.scheme == "http":
+            return http.client.HTTPConnection(self.pinned_ip, self.port, timeout=30)
+        return PinnedHTTPSConnection(self.hostname, self.pinned_ip, self.port, timeout=30)
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, hostname: str, pinned_ip: str, port: int, timeout: int = 30):
+        super().__init__(hostname, port=port, timeout=timeout, context=ssl.create_default_context())
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def resolve_and_validate_target(hostname: str, allow_remote: bool) -> str:
+    try:
+        literal_ip = ipaddress.ip_address(hostname)
+        addresses = [str(literal_ip)]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise ValueError(f"failed to resolve proxy target: {exc}") from exc
+        addresses = []
+        for info in infos:
+            addr = info[4][0]
+            if addr not in addresses:
+                addresses.append(addr)
+    if not addresses:
+        raise ValueError("proxy target resolved to no addresses")
+    for addr in addresses:
+        ip = ipaddress.ip_address(addr)
+        if ip.is_loopback:
+            return addr
+    if not allow_remote:
+        raise ValueError("proxy target must resolve to loopback unless --allow-remote is set")
+    for addr in addresses:
+        ip = ipaddress.ip_address(addr)
+        if not ip.is_link_local and not ip.is_reserved and not ip.is_multicast and not ip.is_unspecified:
+            return addr
+    raise ValueError("proxy target resolved only to disallowed addresses")
+
+
+def make_handler(
+    store: FeedbackStore,
+    bind: str,
+    shutdown_state: AutoShutdownState,
+    html_path: Optional[Path] = None,
+    proxy_target: Optional[ProxyTarget] = None,
+) -> type[SecureHandler]:
+    html_root = Path(os.path.realpath(html_path.parent)) if html_path else None
+
+    class ReviewHandler(SecureHandler):
+        pass
+
+    ReviewHandler.bind_host = bind
+    ReviewHandler.store = store
+    ReviewHandler.html_path = html_path
+    ReviewHandler.html_root = html_root
+    ReviewHandler.shutdown_state = shutdown_state
+    ReviewHandler.proxy_target = proxy_target
+    return ReviewHandler
+
+
+def serve_forever(server: ThreadingHTTPServer, shutdown_state: AutoShutdownState) -> None:
+    shutdown_state.attach(server)
+    try:
+        server.serve_forever()
+    finally:
+        shutdown_state.stop_event.set()
+        server.server_close()
+
+
+def start_ipv6_loopback_server(port: int, handler: type[SecureHandler]) -> Optional[IPv6ThreadingHTTPServer]:
+    try:
+        server = IPv6ThreadingHTTPServer(("::1", port), handler)
+    except OSError:
+        return None
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+def stop_auxiliary_server(server: Optional[ThreadingHTTPServer]) -> None:
+    if server is None:
+        return
+    server.shutdown()
+    server.server_close()
+
+
+def run_server(args: argparse.Namespace) -> int:
+    html_path = real_path(args.html_path)
+    if not html_path.is_file():
+        print(f"error: HTML file not found: {html_path}", file=sys.stderr)
+        return 1
+    feedback_path = real_path(args.feedback_json) if args.feedback_json else feedback_path_for(html_path)
+    store = FeedbackStore(feedback_path, html_path.stem, str(html_path))
+    shutdown_state = AutoShutdownState(enabled=not args.no_auto_shutdown)
+    handler = make_handler(store, args.bind, shutdown_state, html_path=html_path)
+    try:
+        server = ThreadingHTTPServer((args.bind, int(args.port)), handler)
+    except OSError as exc:
+        print(f"error: port {args.port} is unavailable: {exc}", file=sys.stderr)
+        return 1
+    url = f"http://localhost:{args.port}/"
+    warn_non_loopback_bind(args.bind)
+    print(f"サーバー起動: {url}")
+    print(f"保存先: {feedback_path}")
+    if (os.environ.get("AKAIRE_NO_BROWSER") or os.environ.get("HTML_REVIEW_NO_BROWSER")) != "1":
+        webbrowser.open(url)
+    ipv6_server = start_ipv6_loopback_server(int(args.port), handler) if args.bind == DEFAULT_BIND else None
+    try:
+        serve_forever(server, shutdown_state)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_auxiliary_server(ipv6_server)
+    print(f"\n終了しました。保存先: {feedback_path}")
+    return 0
+
+
+def run_proxy(args: argparse.Namespace) -> int:
+    try:
+        target = ProxyTarget(args.target_url, args.allow_remote)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    feedback_path = real_path(args.feedback_json) if args.feedback_json else real_path("akaire-proxy.feedback.json")
+    store = FeedbackStore(feedback_path, "proxy", args.target_url)
+    shutdown_state = AutoShutdownState(enabled=not args.no_auto_shutdown)
+    handler = make_handler(store, args.bind, shutdown_state, proxy_target=target)
+    try:
+        server = ThreadingHTTPServer((args.bind, int(args.port)), handler)
+    except OSError as exc:
+        print(f"error: port {args.port} is unavailable: {exc}", file=sys.stderr)
+        return 1
+    review_url = f"http://localhost:{args.port}{target.initial_request_target}"
+    warn_non_loopback_bind(args.bind, proxy=True)
+    print(f"プロキシ起動: {review_url} -> {target.origin_url} ({target.pinned_ip})")
+    if target.has_initial_route:
+        print("target_url のパス/クエリ/フラグメントは初期表示にのみ使用され、以降のリクエストは受け取ったパスをそのまま転送します。")
+    print(f"保存先: {feedback_path}")
+    if (os.environ.get("AKAIRE_NO_BROWSER") or os.environ.get("HTML_REVIEW_NO_BROWSER")) != "1":
+        webbrowser.open(review_url)
+    ipv6_server = start_ipv6_loopback_server(int(args.port), handler) if args.bind == DEFAULT_BIND else None
+    try:
+        serve_forever(server, shutdown_state)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_auxiliary_server(ipv6_server)
+    print(f"\n終了しました。保存先: {feedback_path}")
+    return 0
+
+
+def cli_feedback_path(path_text: str) -> Path:
+    path = real_path(path_text)
+    if not path.is_file():
+        raise FileNotFoundError(f"feedback JSON not found: {path}")
+    return path
+
+
+def load_cli_feedback(path_text: str) -> Tuple[Path, Dict[str, Any]]:
+    path = cli_feedback_path(path_text)
+    return path, read_feedback_file(path)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    _, data = load_cli_feedback(args.feedback_json)
+    print(json.dumps(filtered_data(data, args.status), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_reply(args: argparse.Namespace) -> int:
+    path = cli_feedback_path(args.feedback_json)
+    body = args.body.strip()
+    if not body:
+        raise ValueError("body is required")
+
+    def mutate(data: Dict[str, Any]) -> Dict[str, Any]:
+        comment = find_comment(data, args.comment_id)
+        comment.setdefault("replies", []).append(
+            {
+                "id": make_id("r", reply_id_set(comment)),
+                "author": "claude",
+                "body": body,
+                "created_at": utc_now(),
+            }
+        )
+        comment["updated_at"] = utc_now()
+        return comment
+
+    print(json.dumps(locked_feedback_update(path, mutate), ensure_ascii=False, indent=2))
+    return 0
+
+
+def set_status(args: argparse.Namespace, status: str) -> int:
+    path = cli_feedback_path(args.feedback_json)
+
+    def mutate(data: Dict[str, Any]) -> Dict[str, Any]:
+        comment = find_comment(data, args.comment_id)
+        comment["status"] = status
+        comment["updated_at"] = utc_now()
+        return comment
+
+    print(json.dumps(locked_feedback_update(path, mutate), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_resolve(args: argparse.Namespace) -> int:
+    return set_status(args, "resolved")
+
+
+def cmd_reopen(args: argparse.Namespace) -> int:
+    return set_status(args, "open")
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    _, data = load_cli_feedback(args.feedback_json)
+    selected = filtered_data(data, args.status)
+    comments = selected.get("comments", [])
+    total_comments = data.get("comments", [])
+    open_count = sum(1 for item in total_comments if item.get("status") == "open")
+    resolved_count = sum(1 for item in total_comments if item.get("status") == "resolved")
+    lines: List[str] = [
+        f"# Feedback: {escape_markdown_inline(data.get('report', ''))}",
+        "",
+        f"- Source: {escape_markdown_inline(data.get('report_path', ''))}",
+        f"- Updated: {format_timestamp(data.get('updated_at', ''))}",
+        f"- Open: {open_count} / Resolved: {resolved_count} / Total: {len(total_comments)}",
+        "",
+        "---",
+        "",
+    ]
+    for comment in comments:
+        lines.extend(
+            [
+                (
+                    f"## [{escape_markdown_inline(comment.get('id', ''))}] "
+                    f"[{escape_markdown_inline(comment.get('status', ''))}] "
+                    f"{escape_markdown_inline(comment.get('selector', ''))}"
+                ),
+                "",
+                f"- Route: {escape_markdown_inline(comment.get('route', '/'))}",
+                "",
+                markdown_quote(comment.get("selected_text", "")),
+                "",
+                (
+                    f"**コメント** ({escape_markdown_inline(format_timestamp(comment.get('created_at', '')))} "
+                    f"by {escape_markdown_inline(comment.get('author', 'user'))}):"
+                ),
+                "",
+                escape_markdown_text(comment.get("body", "")),
+                "",
+            ]
+        )
+        replies = comment.get("replies", [])
+        if replies:
+            lines.extend(["### 返信", ""])
+            for reply in replies:
+                lines.append(
+                    (
+                        f"- ({escape_markdown_inline(format_timestamp(reply.get('created_at', '')))} "
+                        f"by {escape_markdown_inline(reply.get('author', ''))}) "
+                        f"{escape_markdown_inline(reply.get('body', ''))}"
+                    )
+                )
+            lines.append("")
+        lines.extend(["---", ""])
+    print("\n".join(lines).rstrip() + "\n")
+    return 0
+
+
+class McpServer:
+    def __init__(self, feedback_path: Path):
+        self.feedback_path = Path(os.path.realpath(feedback_path))
+        self.store = FeedbackStore(self.feedback_path, self.feedback_path.stem, str(self.feedback_path))
+        self.stdout_lock = threading.Lock()
+        self.seen_lock = threading.Lock()
+        self.seen = self._snapshot_user_items(self.store.all_comments())
+
+    def _snapshot_user_items(self, comments: List[Dict[str, Any]]) -> set[str]:
+        seen: set[str] = set()
+        for comment in comments:
+            if comment.get("author") == "user":
+                seen.add(f"comment:{comment.get('id')}")
+            for reply in comment.get("replies", []):
+                if reply.get("author") == "user":
+                    seen.add(f"reply:{comment.get('id')}:{reply.get('id')}")
+        return seen
+
+    def run(self) -> int:
+        for line in sys.stdin:
+            if not line.strip():
+                continue
+            try:
+                message = json.loads(line)
+                response = self.handle(message)
+            except Exception as exc:
+                response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": str(exc)}}
+            if response is not None:
+                self._write_response(response)
+        return 0
+
+    def _write_response(self, response: Dict[str, Any]) -> None:
+        with self.stdout_lock:
+            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    def handle(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        msg_id = message.get("id")
+        method = message.get("method")
+        params = message.get("params") or {}
+        if msg_id is None and str(method).startswith("notifications/"):
+            return None
+        try:
+            if method == "initialize":
+                result = {
+                    "protocolVersion": params.get("protocolVersion") or "2025-06-18",
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "akaire", "version": VERSION},
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": self.tools()}
+            elif method == "tools/call":
+                if params.get("name") == "watch_comments":
+                    # watch_comments long-polls (up to 3600s); running it inline
+                    # would freeze the stdin loop and starve every other request,
+                    # including ping.
+                    self._start_watch_worker(msg_id, params)
+                    return None
+                result = self.call_tool(params)
+            else:
+                return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "method not found"}}
+            return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+        except (ValueError, KeyError) as exc:
+            return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": str(exc)}}
+
+    def _start_watch_worker(self, msg_id: Any, params: Dict[str, Any]) -> None:
+        def work() -> None:
+            try:
+                response = {"jsonrpc": "2.0", "id": msg_id, "result": self.call_tool(params)}
+            except (ValueError, KeyError) as exc:
+                response = {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": str(exc)}}
+            except Exception as exc:
+                response = {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32603, "message": str(exc)}}
+            self._write_response(response)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def tools(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "name": "read_comments",
+                "description": "Read akaire comments from a feedback JSON file.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"status": {"type": "string", "enum": ["open", "resolved", "all"], "default": "all"}},
+                    "additionalProperties": False,
+                },
+                "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+            },
+            {
+                "name": "reply_comment",
+                "description": "Add a claude-authored reply to one comment by id.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"comment_id": {"type": "string"}, "body": {"type": "string", "minLength": 1}},
+                    "required": ["comment_id", "body"],
+                    "additionalProperties": False,
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+            },
+            {
+                "name": "resolve_comment",
+                "description": "Mark one comment as resolved by id.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"comment_id": {"type": "string"}},
+                    "required": ["comment_id"],
+                    "additionalProperties": False,
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+            },
+            {
+                "name": "reopen_comment",
+                "description": "Mark one comment as open by id.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"comment_id": {"type": "string"}},
+                    "required": ["comment_id"],
+                    "additionalProperties": False,
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+            },
+            {
+                "name": "watch_comments",
+                "description": "Long-poll for new user comments/replies. Returns {\"events\": [...], \"count\": N}; one return may contain multiple events. On timeout it returns {\"timeout\": true, \"events\": [], \"count\": 0}, which is not an error; call again.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"timeout_seconds": {"type": "number", "default": 300, "minimum": 1, "maximum": 3600}},
+                    "additionalProperties": False,
+                },
+                "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+            },
+        ]
+
+    def call_tool(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "read_comments":
+            result = self.read_comments(str(args.get("status", "all")))
+        elif name == "reply_comment":
+            result = self.reply_comment(str(args.get("comment_id", "")), str(args.get("body", "")))
+        elif name == "resolve_comment":
+            result = self.set_status(str(args.get("comment_id", "")), "resolved")
+        elif name == "reopen_comment":
+            result = self.set_status(str(args.get("comment_id", "")), "open")
+        elif name == "watch_comments":
+            result = self.watch_comments(float(args.get("timeout_seconds", 300)))
+        else:
+            raise ValueError(f"unknown tool: {name}")
+        return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}], "isError": False}
+
+    def read_comments(self, status: str) -> Dict[str, Any]:
+        if status not in {"open", "resolved", "all"}:
+            raise ValueError("status must be open, resolved, or all")
+        data = filtered_data(self.store.all_data(), status)
+        return {"comments": data.get("comments", []), "count": len(data.get("comments", []))}
+
+    def reply_comment(self, comment_id: str, body: str) -> Dict[str, Any]:
+        if not comment_id:
+            raise ValueError("comment_id is required")
+        return self.store.add_reply(comment_id, {"body": body, "author": "claude"})
+
+    def set_status(self, comment_id: str, status: str) -> Dict[str, Any]:
+        if not comment_id:
+            raise ValueError("comment_id is required")
+        return self.store.update_comment(comment_id, {"status": status})
+
+    def watch_comments(self, timeout_seconds: float) -> Dict[str, Any]:
+        deadline = time.time() + max(1.0, min(timeout_seconds, 3600.0))
+        events = list(self._new_user_events(self.store.all_comments()))
+        if events:
+            return {"events": events, "count": len(events)}
+        last_mtime = self.feedback_path.stat().st_mtime_ns if self.feedback_path.exists() else 0
+        while time.time() < deadline:
+            time.sleep(min(WATCH_POLL_SECONDS, max(0.0, deadline - time.time())))
+            current_mtime = self.feedback_path.stat().st_mtime_ns if self.feedback_path.exists() else 0
+            if current_mtime == last_mtime:
+                continue
+            last_mtime = current_mtime
+            comments = self.store.all_comments()
+            events = list(self._new_user_events(comments))
+            if events:
+                return {"events": events, "count": len(events)}
+        return {"timeout": True, "events": [], "count": 0}
+
+    def _new_user_events(self, comments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        events: List[Dict[str, Any]] = []
+        with self.seen_lock:
+            for comment in comments:
+                key = f"comment:{comment.get('id')}"
+                if comment.get("author") == "user" and key not in self.seen:
+                    self.seen.add(key)
+                    events.append({"type": "comment", "comment": comment})
+                for reply in comment.get("replies", []):
+                    reply_key = f"reply:{comment.get('id')}:{reply.get('id')}"
+                    if reply.get("author") == "user" and reply_key not in self.seen:
+                        self.seen.add(reply_key)
+                        events.append({"type": "reply", "comment": comment, "reply": reply})
+        return events
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    return McpServer(real_path(args.feedback_json)).run()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="akaire",
+        description="PR-review style sticky comments for local HTML reports.",
+    )
+    parser.add_argument("--version", action="version", version=f"akaire {VERSION}")
+    subparsers = parser.add_subparsers(dest="command")
+
+    serve = subparsers.add_parser("serve", help="serve a local HTML file with review UI")
+    serve.add_argument("html_path")
+    serve.add_argument("--port", type=int, default=DEFAULT_PORT)
+    serve.add_argument(
+        "--bind",
+        default=DEFAULT_BIND,
+        help="bind address (default: 127.0.0.1); non-loopback binds expose unauthenticated read/write APIs",
+    )
+    serve.add_argument("--feedback-json")
+    serve.add_argument("--no-auto-shutdown", action="store_true")
+    serve.set_defaults(func=run_server)
+
+    proxy = subparsers.add_parser("proxy", help="proxy a local dev server and inject review UI into HTML")
+    proxy.add_argument("target_url")
+    proxy.add_argument("--port", type=int, default=DEFAULT_PORT)
+    proxy.add_argument(
+        "--bind",
+        default=DEFAULT_BIND,
+        help="bind address (default: 127.0.0.1); non-loopback binds expose comments and the proxied dev server",
+    )
+    proxy.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="allow proxy targets outside loopback, including private LAN ranges 10/8, 172.16/12, and 192.168/16",
+    )
+    proxy.add_argument("--feedback-json")
+    proxy.add_argument("--no-auto-shutdown", action="store_true")
+    proxy.set_defaults(func=run_proxy)
+
+    mcp = subparsers.add_parser("mcp", help="run stdio MCP server for a feedback JSON")
+    mcp.add_argument("feedback_json")
+    mcp.set_defaults(func=cmd_mcp)
+
+    list_cmd = subparsers.add_parser("list", help="print feedback JSON")
+    list_cmd.add_argument("feedback_json")
+    list_cmd.add_argument("--status", choices=["open", "resolved", "all"], default="all")
+    list_cmd.set_defaults(func=cmd_list)
+
+    reply = subparsers.add_parser("reply", help="add a claude reply to a comment")
+    reply.add_argument("feedback_json")
+    reply.add_argument("comment_id")
+    reply.add_argument("body")
+    reply.set_defaults(func=cmd_reply)
+
+    resolve = subparsers.add_parser("resolve", help="mark a comment as resolved")
+    resolve.add_argument("feedback_json")
+    resolve.add_argument("comment_id")
+    resolve.set_defaults(func=cmd_resolve)
+
+    reopen = subparsers.add_parser("reopen", help="mark a comment as open")
+    reopen.add_argument("feedback_json")
+    reopen.add_argument("comment_id")
+    reopen.set_defaults(func=cmd_reopen)
+
+    export = subparsers.add_parser("export", help="export feedback as Markdown")
+    export.add_argument("feedback_json")
+    export.add_argument("--status", choices=["open", "resolved", "all"], default="all")
+    export.set_defaults(func=cmd_export)
+
+    return parser
+
+
+def normalize_argv(argv: List[str]) -> List[str]:
+    if not argv:
+        return argv
+    first = argv[0]
+    commands = {"serve", "proxy", "mcp", "list", "reply", "resolve", "reopen", "export"}
+    if first in {"-h", "--help", "--version"} or first in commands:
+        return argv
+    return ["serve"] + argv
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(normalize_argv(list(sys.argv[1:] if argv is None else argv)))
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 0
+    try:
+        return int(args.func(args))
+    except (FileNotFoundError, ValueError, KeyError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

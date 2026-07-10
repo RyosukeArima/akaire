@@ -3211,3 +3211,165 @@ def test_65_serve_with_explicit_port_still_fails_fast_when_busy(tmp_path: Path):
     finally:
         stop_proc(proc)
         occupying.close()
+
+
+def test_66_post_negative_content_length_does_not_hang(tmp_path: Path):
+    # Regression: read_raw_body() must reject a negative Content-Length the
+    # same way proxy_request() does, instead of calling rfile.read(-1), which
+    # blocks reading toward EOF and lets an unauthenticated POST hang a
+    # handler thread indefinitely.
+    proc, port, _html_path, _feedback = start_review_server(tmp_path)
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            request = f"POST /not-a-review-path HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: -1\r\n\r\n"
+            sock.sendall(request.encode())
+            sock.settimeout(3)
+            response = b""
+            try:
+                while b"\r\n\r\n" not in response:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    response += chunk
+            except OSError:
+                pass
+        finally:
+            sock.close()
+        assert response, "no response within 3s: a negative Content-Length likely hung the reader"
+        status_line = response.split(b"\r\n", 1)[0]
+        assert status_line.split(b" ")[1] == b"400"
+    finally:
+        stop_proc(proc)
+
+
+def test_67_mcp_watch_comments_toctou_does_not_lose_write_before_mtime_capture(tmp_path: Path):
+    # Regression: watch_comments() used to snapshot comments via all_comments()
+    # BEFORE capturing last_mtime. A write landing in that window updates the
+    # file's mtime but is absent from the snapshot, so the poll loop's
+    # `current_mtime == last_mtime` check never fires and the write is lost
+    # until a later, unrelated write happens to nudge the mtime again.
+    feedback = tmp_path / "toctou.feedback.json"
+    write_feedback(feedback, [])
+    namespace = load_script_globals()
+    mcp_server_cls = namespace["McpServer"]
+    server = mcp_server_cls(feedback)
+
+    new_comment = {
+        "id": "c_toctou",
+        "route": "/",
+        "selector": "#target",
+        "selected_text": "Target",
+        "body": "Written during the read/mtime-capture window",
+        "status": "open",
+        "author": "user",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "replies": [],
+    }
+
+    original_all_comments = server.store.all_comments
+    call_count = {"n": 0}
+
+    def racy_all_comments():
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            pre_write_result = original_all_comments()
+            write_feedback(feedback, [new_comment])
+            return pre_write_result
+        return original_all_comments()
+
+    server.store.all_comments = racy_all_comments
+
+    result = server.watch_comments(timeout_seconds=3)
+
+    assert result.get("count") == 1, result
+    assert result["events"][0]["comment"]["id"] == "c_toctou"
+
+
+@pytest.fixture()
+def csp_multi_server():
+    body = b"<!doctype html><html><body><h1>Multi CSP</h1></body></html>"
+
+    class CspMultiHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", "script-src 'self'")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    port = free_port()
+    server = ThreadingHTTPServer(("127.0.0.1", port), CspMultiHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield port
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_68_proxy_preserves_both_directives_when_upstream_sends_multiple_csp(
+    tmp_path: Path, csp_multi_server: int
+):
+    # Regression: proxy_request() used to collapse every upstream
+    # Content-Security-Policy header into a single dict entry (last one wins)
+    # before patching, then stamp that one patched value back onto ALL of the
+    # CSP header lines. Browsers enforce each CSP header independently, so a
+    # directive that lived only on a different header (e.g. frame-ancestors)
+    # was silently dropped from the page's actual protection.
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{csp_multi_server}")
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})
+        response = conn.getresponse()
+        response.read()
+        csp_values = response.msg.get_all("Content-Security-Policy")
+        conn.close()
+        assert csp_values is not None
+        assert len(csp_values) == 2
+        script_csp = next(v for v in csp_values if v.startswith("script-src"))
+        frame_csp = next(v for v in csp_values if v.startswith("frame-ancestors"))
+        assert "frame-ancestors 'none'" in frame_csp
+        assert "'nonce-" in script_csp
+    finally:
+        stop_proc(proc)
+
+
+def test_69_patch_response_csp_patches_each_multiple_csp_header_independently():
+    namespace = load_script_globals()
+    patch_response_csp = namespace["patch_response_csp"]
+
+    response_headers = [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Content-Security-Policy", "script-src 'self'"),
+        ("Content-Security-Policy", "frame-ancestors 'none'"),
+    ]
+    patched_headers, csp_warning = patch_response_csp(response_headers, "TESTNONCE")
+
+    assert patched_headers[0] == ("Content-Type", "text/html; charset=utf-8")
+    csp_values = [v for k, v in patched_headers if k.lower() == "content-security-policy"]
+    assert len(csp_values) == 2
+    script_csp = next(v for v in csp_values if v.startswith("script-src"))
+    frame_csp = next(v for v in csp_values if v.startswith("frame-ancestors"))
+    assert "'nonce-TESTNONCE'" in script_csp
+    assert frame_csp == "frame-ancestors 'none'"
+    assert csp_warning is False
+
+
+def test_70_patch_response_csp_warns_if_any_header_is_unpatchable():
+    namespace = load_script_globals()
+    patch_response_csp = namespace["patch_response_csp"]
+
+    response_headers = [
+        ("Content-Security-Policy", "script-src 'self'"),
+        ("Content-Security-Policy", "script-src 'none'"),
+    ]
+    _patched_headers, csp_warning = patch_response_csp(response_headers, "TESTNONCE")
+    assert csp_warning is True

@@ -2821,6 +2821,23 @@ def patch_csp_value(csp: str, nonce: str) -> Tuple[str, bool]:
     return "; ".join(patched), script_ok and style_ok
 
 
+def patch_response_csp(response_headers: List[Tuple[str, str]], nonce: str) -> Tuple[List[Tuple[str, str]], bool]:
+    # Upstreams may send multiple Content-Security-Policy headers; browsers
+    # enforce all of them (each is independently binding), so every one must
+    # be patched on its own rather than collapsed into a single value.
+    csp_warning = False
+    patched_headers: List[Tuple[str, str]] = []
+    for key, value in response_headers:
+        if key.lower() != "content-security-policy":
+            patched_headers.append((key, value))
+            continue
+        patched, ok = patch_csp_value(value, nonce)
+        if not ok:
+            csp_warning = True
+        patched_headers.append((key, patched))
+    return patched_headers, csp_warning
+
+
 def patch_meta_csp(html_text: str, nonce: str) -> Tuple[str, bool]:
     warning = False
 
@@ -3295,15 +3312,8 @@ class SecureHandler(BaseHTTPRequestHandler):
                 return
             conn.close()
             text = data.decode(response.headers.get_content_charset() or "utf-8", errors="replace")
-            csp = dict((k.lower(), v) for k, v in response_headers).get("content-security-policy", "")
             nonce = secrets.token_urlsafe(16)
-            csp_warning = False
-            if csp:
-                patched, ok = patch_csp_value(csp, nonce)
-                csp_warning = not ok
-                response_headers = [
-                    (k, patched if k.lower() == "content-security-policy" else v) for k, v in response_headers
-                ]
+            response_headers, csp_warning = patch_response_csp(response_headers, nonce)
             text, _, csp_warning = inject_assets(text, nonce, csp_warning)
             # The body was re-encoded to UTF-8 above; leaving the upstream charset
             # in the header/meta would garble non-UTF-8 (e.g. Shift_JIS) pages.
@@ -3422,6 +3432,9 @@ class SecureHandler(BaseHTTPRequestHandler):
         try:
             length = int(raw_length)
         except ValueError:
+            self.send_error_json(400, "invalid Content-Length")
+            return None
+        if length < 0:
             self.send_error_json(400, "invalid Content-Length")
             return None
         if length > MAX_BODY_BYTES:
@@ -3997,10 +4010,10 @@ class McpServer:
 
     def watch_comments(self, timeout_seconds: float) -> Dict[str, Any]:
         deadline = time.time() + max(1.0, min(timeout_seconds, 3600.0))
+        last_mtime = self.feedback_path.stat().st_mtime_ns if self.feedback_path.exists() else 0
         events = list(self._new_user_events(self.store.all_comments()))
         if events:
             return {"events": events, "count": len(events)}
-        last_mtime = self.feedback_path.stat().st_mtime_ns if self.feedback_path.exists() else 0
         while time.time() < deadline:
             time.sleep(min(WATCH_POLL_SECONDS, max(0.0, deadline - time.time())))
             current_mtime = self.feedback_path.stat().st_mtime_ns if self.feedback_path.exists() else 0

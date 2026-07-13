@@ -5,6 +5,7 @@ import http.client
 import json
 import math
 import os
+import queue
 import runpy
 import socket
 import subprocess
@@ -150,6 +151,31 @@ def stop_proc(proc: subprocess.Popen[str]) -> None:
 def read_stderr(proc: subprocess.Popen[str]) -> str:
     assert proc.stderr is not None
     return proc.stderr.read()
+
+
+def collect_stdout_lines(proc: subprocess.Popen[str], deadline_seconds: float = 6.0) -> list[str]:
+    # Reads proc.stdout on a background (daemon) thread so a blocking readline()
+    # caused by unflushed pipe buffering cannot hang the test itself: the main
+    # thread only ever waits up to deadline_seconds via queue.get(timeout=...).
+    assert proc.stdout is not None
+    line_queue: "queue.Queue[str]" = queue.Queue()
+
+    def _reader() -> None:
+        for line in iter(proc.stdout.readline, ""):  # type: ignore[union-attr]
+            line_queue.put(line)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    lines: list[str] = []
+    deadline = time.time() + deadline_seconds
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        try:
+            lines.append(line_queue.get(timeout=remaining))
+        except queue.Empty:
+            break
+    return lines
 
 
 def write_feedback(path: Path, comments: list[dict]) -> None:
@@ -575,7 +601,7 @@ def test_03c_export_includes_comment_route(tmp_path: Path):
         check=True,
     )
     assert "## [c_route] [open] #target" in result.stdout
-    assert "- Route: /alpha?tab=overview" in result.stdout
+    assert "- ルート: /alpha?tab=overview" in result.stdout
 
 
 def test_03d_export_escapes_markdown_active_comment_fields(tmp_path: Path):
@@ -635,8 +661,14 @@ def test_04_05_06_spa_observer_route_hydration_logic_is_injected(tmp_path: Path)
         assert "popstate" in text
         assert "hashchange" in text
         assert 'document.addEventListener("scroll", scheduleBadgeRender, { capture: true, passive: true })' in text
-        assert 'document.addEventListener("transitionend", scheduleBadgeRender, true)' in text
-        assert 'document.addEventListener("animationend", scheduleBadgeRender, true)' in text
+        # C3 (usability spec): transitionend/animationend now route through the
+        # continuous rAF tracking loop instead of a single scheduleBadgeRender()
+        # call, so badges follow the target during the transition, not just at
+        # its end. See onContinuousTrackStart/onContinuousTrackEnd.
+        assert 'document.addEventListener("transitionstart", onContinuousTrackStart, true)' in text
+        assert 'document.addEventListener("animationstart", onContinuousTrackStart, true)' in text
+        assert 'document.addEventListener("transitionend", onContinuousTrackEnd, true)' in text
+        assert 'document.addEventListener("animationend", onContinuousTrackEnd, true)' in text
         assert 'window.addEventListener("load", scheduleBadgeRender, { passive: true })' in text
         assert "document.fonts.ready" in text
         assert "new ResizeObserver(scheduleBadgeRender)" in text
@@ -1484,15 +1516,19 @@ def test_33_comment_list_is_own_scroll_container_for_many_comments(tmp_path: Pat
         stop_proc(proc)
 
 
-def test_34_resolved_comments_do_not_keep_display_numbers(tmp_path: Path):
+def test_34_comment_display_numbers_stay_stable_across_resolve_and_reopen(tmp_path: Path):
+    # C2 (usability spec): numbering is a single, stable, created_at-ordered
+    # sequence over ALL comments regardless of status, so resolving/reopening
+    # one comment must never renumber its siblings. Resolved cards keep their
+    # number alongside the checkmark so "#3" stays referenceable after resolve.
     playwright = pytest.importorskip("playwright.sync_api")
-    html_path = tmp_path / "resolved_numbering.html"
+    html_path = tmp_path / "stable_numbering.html"
     html_path.write_text(
         """<!doctype html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Resolved numbering fixture</title>
+  <title>Stable numbering fixture</title>
   <style>
     body { font-family: sans-serif; min-height: 720px; padding: 48px; }
     .target { display: block; width: 240px; margin: 0 0 72px; padding: 18px; border: 1px solid #777; }
@@ -1500,37 +1536,37 @@ def test_34_resolved_comments_do_not_keep_display_numbers(tmp_path: Path):
 </head>
 <body>
   <main>
-    <p id="target-resolved" class="target">Resolved target</p>
-    <p id="target-open-a" class="target">Open target A</p>
-    <p id="target-open-b" class="target">Open target B</p>
+    <p id="target-a" class="target">Target A</p>
+    <p id="target-b" class="target">Target B</p>
+    <p id="target-c" class="target">Target C</p>
   </main>
 </body>
 </html>
 """,
         encoding="utf-8",
     )
-    feedback = html_path.with_name("resolved_numbering.feedback.json")
+    feedback = html_path.with_name("stable_numbering.feedback.json")
     write_feedback(
         feedback,
         [
             {
-                "id": "c_resolved",
+                "id": "c_a",
                 "route": "/",
-                "selector": "#target-resolved",
-                "selected_text": "Resolved target",
-                "body": "Already resolved",
-                "status": "resolved",
+                "selector": "#target-a",
+                "selected_text": "Target A",
+                "body": "Comment A",
+                "status": "open",
                 "author": "user",
                 "created_at": "2026-01-01T00:00:00Z",
                 "updated_at": "2026-01-01T00:00:00Z",
                 "replies": [],
             },
             {
-                "id": "c_open_a",
+                "id": "c_b",
                 "route": "/",
-                "selector": "#target-open-a",
-                "selected_text": "Open target A",
-                "body": "Open comment A",
+                "selector": "#target-b",
+                "selected_text": "Target B",
+                "body": "Comment B (will be resolved then reopened)",
                 "status": "open",
                 "author": "user",
                 "created_at": "2026-01-01T00:01:00Z",
@@ -1538,11 +1574,11 @@ def test_34_resolved_comments_do_not_keep_display_numbers(tmp_path: Path):
                 "replies": [],
             },
             {
-                "id": "c_open_b",
+                "id": "c_c",
                 "route": "/",
-                "selector": "#target-open-b",
-                "selected_text": "Open target B",
-                "body": "Open comment B",
+                "selector": "#target-c",
+                "selected_text": "Target C",
+                "body": "Comment C",
                 "status": "open",
                 "author": "user",
                 "created_at": "2026-01-01T00:02:00Z",
@@ -1560,35 +1596,59 @@ def test_34_resolved_comments_do_not_keep_display_numbers(tmp_path: Path):
                 page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
                 page.wait_for_function(
                     """() => document.querySelectorAll(".akaire-card").length === 3 &&
-                      document.querySelectorAll(".akaire-element-badge").length === 2"""
+                      document.querySelectorAll(".akaire-element-badge").length === 3"""
                 )
-                initial = page.evaluate(
-                    """() => ({
-                      badges: Array.from(document.querySelectorAll(".akaire-element-badge")).map((badge) => badge.textContent.trim()),
-                      openA: document.querySelector('[data-comment-id="c_open_a"] .akaire-card-index').textContent.trim(),
-                      openB: document.querySelector('[data-comment-id="c_open_b"] .akaire-card-index').textContent.trim(),
-                      resolvedText: document.querySelector('[data-comment-id="c_resolved"] .akaire-card-index').textContent.trim(),
-                      resolvedHasSvg: !!document.querySelector('[data-comment-id="c_resolved"] .akaire-card-index.is-resolved svg')
+                # Badge DOM insertion order is not sorted (badges are absolutely
+                # positioned and reused/recreated independently of card order),
+                # so compare the badge number *set* rather than array order.
+                read_numbers = """() => ({
+                      badges: Array.from(document.querySelectorAll(".akaire-element-badge")).map((badge) => badge.textContent.trim()).sort(),
+                      a: document.querySelector('[data-comment-id="c_a"] .akaire-card-index').textContent.trim(),
+                      b: document.querySelector('[data-comment-id="c_b"] .akaire-card-index').textContent.trim(),
+                      c: document.querySelector('[data-comment-id="c_c"] .akaire-card-index').textContent.trim(),
+                      bIsResolved: !!document.querySelector('[data-comment-id="c_b"] .akaire-card-index.is-resolved')
                     })"""
-                )
+                initial = page.evaluate(read_numbers)
                 assert initial == {
-                    "badges": ["1", "2"],
-                    "openA": "1",
-                    "openB": "2",
-                    "resolvedText": "",
-                    "resolvedHasSvg": True,
+                    "badges": ["1", "2", "3"],
+                    "a": "1",
+                    "b": "2",
+                    "c": "3",
+                    "bIsResolved": False,
                 }
 
-                page.locator('[data-comment-id="c_open_a"] [data-action="toggle"]').click()
+                page.locator('[data-comment-id="c_b"] [data-action="toggle"]').click()
                 page.wait_for_function(
                     """() => {
-                      const badges = Array.from(document.querySelectorAll(".akaire-element-badge")).map((badge) => badge.textContent.trim());
-                      const openB = document.querySelector('[data-comment-id="c_open_b"] .akaire-card-index');
-                      const openAResolved = document.querySelector('[data-comment-id="c_open_a"] .akaire-card-index.is-resolved svg');
-                      return badges.length === 1 && badges[0] === "1" && openB &&
-                        openB.textContent.trim() === "1" && !!openAResolved;
+                      const b = document.querySelector('[data-comment-id="c_b"] .akaire-card-index');
+                      return b && b.classList.contains("is-resolved");
                     }"""
                 )
+                after_resolve = page.evaluate(read_numbers)
+                assert after_resolve == {
+                    "badges": ["1", "3"],
+                    "a": "1",
+                    "b": "2",
+                    "c": "3",
+                    "bIsResolved": True,
+                }
+                assert page.locator('[data-comment-id="c_b"] .akaire-card-index.is-resolved svg').count() == 1
+
+                page.locator('[data-comment-id="c_b"] [data-action="toggle"]').click()
+                page.wait_for_function(
+                    """() => {
+                      const b = document.querySelector('[data-comment-id="c_b"] .akaire-card-index');
+                      return b && !b.classList.contains("is-resolved");
+                    }"""
+                )
+                after_reopen = page.evaluate(read_numbers)
+                assert after_reopen == {
+                    "badges": ["1", "2", "3"],
+                    "a": "1",
+                    "b": "2",
+                    "c": "3",
+                    "bIsResolved": False,
+                }
             finally:
                 browser.close()
     finally:
@@ -3865,3 +3925,418 @@ def test_82_cli_help_teaches_reply_before_resolve_discipline():
         assert result.returncode == 0
         assert "akaire resolve" in result.stdout
         assert "Never resolve without a prior reply" in result.stdout
+
+
+def test_83_ready_line_is_emitted_promptly_for_piped_stdout_serve(tmp_path: Path):
+    # C1 (usability spec, most critical): piped/redirected stdout defaults to
+    # block buffering, so without explicit line buffering the startup banner
+    # and machine-readable ready line can sit unflushed for as long as the
+    # server runs. Deliberately do NOT set PYTHONUNBUFFERED here (unlike
+    # start_review_server()) so this exercises akaire's own buffering fix
+    # rather than the test harness working around it.
+    html_path = tmp_path / "ready.html"
+    html_path.write_text("<!doctype html><html><body><p id='target'>T</p></body></html>", encoding="utf-8")
+    port = free_port()
+    env = os.environ.copy()
+    env["AKAIRE_NO_BROWSER"] = "1"
+    env["AKAIRE_SHUTDOWN_GRACE_SECONDS"] = "1"
+    env.pop("PYTHONUNBUFFERED", None)
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "serve", str(html_path), "--port", str(port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        lines = collect_stdout_lines(proc, deadline_seconds=6.0)
+        banner_lines = [line for line in lines if "サーバー起動: http://localhost:" in line]
+        ready_lines = [line for line in lines if line.strip().startswith('{"akaire"')]
+        assert banner_lines, f"startup banner not observed within timeout; lines so far: {lines!r}"
+        assert ready_lines, f"machine-readable ready line not observed within timeout; lines so far: {lines!r}"
+        payload = json.loads(ready_lines[0])
+        assert payload["akaire"] == "ready"
+        assert payload["mode"] == "serve"
+        assert payload["url"] == f"http://localhost:{port}/"
+        assert payload["port"] == port
+        assert payload["feedback_json"].endswith("ready.feedback.json")
+        assert Path(payload["feedback_json"]).is_absolute()
+    finally:
+        stop_proc(proc)
+
+
+def test_84_ready_line_is_emitted_promptly_for_piped_stdout_proxy(tmp_path: Path, target_server: int):
+    port = free_port()
+    feedback = tmp_path / "proxy_ready.feedback.json"
+    target_url = f"http://127.0.0.1:{target_server}"
+    env = os.environ.copy()
+    env["AKAIRE_NO_BROWSER"] = "1"
+    env["AKAIRE_SHUTDOWN_GRACE_SECONDS"] = "1"
+    env.pop("PYTHONUNBUFFERED", None)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "proxy",
+            target_url,
+            "--port",
+            str(port),
+            "--feedback-json",
+            str(feedback),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        lines = collect_stdout_lines(proc, deadline_seconds=6.0)
+        banner_lines = [line for line in lines if "プロキシ起動:" in line]
+        ready_lines = [line for line in lines if line.strip().startswith('{"akaire"')]
+        assert banner_lines, f"proxy startup banner not observed within timeout; lines so far: {lines!r}"
+        assert ready_lines, f"proxy ready line not observed within timeout; lines so far: {lines!r}"
+        payload = json.loads(ready_lines[0])
+        assert payload["akaire"] == "ready"
+        assert payload["mode"] == "proxy"
+        assert payload["target"] == target_url
+        assert payload["port"] == port
+        assert payload["url"].startswith(f"http://localhost:{port}")
+        assert Path(payload["feedback_json"]).is_absolute()
+    finally:
+        stop_proc(proc)
+
+
+def test_85_ready_line_reports_actual_port_after_fallback(tmp_path: Path):
+    html_path = tmp_path / "fallback_ready.html"
+    html_path.write_text("<!doctype html><html><body><p id='target'>T</p></body></html>", encoding="utf-8")
+    occupied_port = free_port()
+    occupying = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupying.bind(("127.0.0.1", occupied_port))
+    occupying.listen(1)
+    env = os.environ.copy()
+    env["AKAIRE_NO_BROWSER"] = "1"
+    env["AKAIRE_SHUTDOWN_GRACE_SECONDS"] = "1"
+    env["AKAIRE_DEFAULT_PORT"] = str(occupied_port)
+    env.pop("PYTHONUNBUFFERED", None)
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "serve", str(html_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        lines = collect_stdout_lines(proc, deadline_seconds=8.0)
+        ready_lines = [line for line in lines if line.strip().startswith('{"akaire"')]
+        assert ready_lines, f"ready line not observed within timeout; lines so far: {lines!r}"
+        payload = json.loads(ready_lines[0])
+        assert payload["port"] != occupied_port
+        assert occupied_port < payload["port"] <= occupied_port + 50
+        assert payload["url"] == f"http://localhost:{payload['port']}/"
+        wait_http(payload["port"])
+    finally:
+        stop_proc(proc)
+        occupying.close()
+
+
+def test_86_badge_follows_target_mid_transition_via_raf_loop(tmp_path: Path):
+    # C3 (usability spec, owner dogfooding feedback "time lag"): badges only
+    # used to re-render on transitionend/animationend, so during a CSS
+    # transition the badge stayed pinned to the element's start position and
+    # visibly snapped at the end. Sample mid-transition (not just before/after)
+    # to prove the badge is actually tracking every frame, not just the
+    # endpoints. The 1200ms transition and generous 40px tolerance keep this
+    # robust to CI scheduling jitter.
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "mid_transition.html"
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Mid transition fixture</title>
+  <style>
+    body { font-family: sans-serif; margin: 0; min-height: 640px; padding: 56px; }
+    #mover { position: relative; left: 0px; width: 160px; padding: 10px; border: 1px solid #777; transition: left 1200ms linear; }
+    #mover.moved { left: 420px; }
+  </style>
+</head>
+<body>
+  <main><div id="mover">Moving target</div></main>
+  <script>
+    window.startMove = function () { document.getElementById("mover").classList.add("moved"); };
+  </script>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("mid_transition.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_mover",
+                "route": "/",
+                "selector": "#mover",
+                "selected_text": "Moving target",
+                "body": "Track badge during transition",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 620})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector(".akaire-element-badge")
+                initial_left = page.evaluate("() => document.querySelector('#mover').getBoundingClientRect().left")
+                page.evaluate("window.startMove()")
+                page.wait_for_timeout(500)
+                mid = page.evaluate(
+                    """() => {
+                      const badge = document.querySelector('.akaire-element-badge').getBoundingClientRect();
+                      const target = document.querySelector('#mover').getBoundingClientRect();
+                      return { badgeLeft: badge.left, targetLeft: target.left };
+                    }"""
+                )
+                assert mid["targetLeft"] > initial_left + 80, "transition did not progress as expected by the sample point"
+                assert mid["targetLeft"] < initial_left + 420, "sample was taken after the transition already finished"
+                assert abs(mid["badgeLeft"] - mid["targetLeft"]) <= 40, (
+                    f"badge did not follow target mid-transition: {mid}"
+                )
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_87_startup_banner_includes_auto_shutdown_next_action_and_stop_hints(tmp_path: Path):
+    html_path = tmp_path / "banner.html"
+    html_path.write_text("<!doctype html><html><body><p id='target'>T</p></body></html>", encoding="utf-8")
+    port = free_port()
+    env = os.environ.copy()
+    env["AKAIRE_NO_BROWSER"] = "1"
+    env["AKAIRE_SHUTDOWN_GRACE_SECONDS"] = "1"
+    env.pop("PYTHONUNBUFFERED", None)
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "serve", str(html_path), "--port", str(port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        lines = collect_stdout_lines(proc, deadline_seconds=6.0)
+        banner_text = "".join(lines)
+        assert "自動終了" in banner_text
+        assert "--no-auto-shutdown" in banner_text
+        assert "コメント追加" in banner_text
+        assert "Ctrl+C" in banner_text
+    finally:
+        stop_proc(proc)
+
+
+def test_88_no_auto_shutdown_flag_suppresses_auto_shutdown_banner_line(tmp_path: Path):
+    html_path = tmp_path / "banner_no_shutdown.html"
+    html_path.write_text("<!doctype html><html><body><p id='target'>T</p></body></html>", encoding="utf-8")
+    port = free_port()
+    env = os.environ.copy()
+    env["AKAIRE_NO_BROWSER"] = "1"
+    env.pop("PYTHONUNBUFFERED", None)
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "serve", str(html_path), "--port", str(port), "--no-auto-shutdown"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        lines = collect_stdout_lines(proc, deadline_seconds=6.0)
+        banner_text = "".join(lines)
+        assert "自動終了" not in banner_text
+        assert "コメント追加" in banner_text
+        assert "Ctrl+C" in banner_text
+    finally:
+        stop_proc(proc)
+
+
+def test_89_should_auto_open_browser_respects_flag_and_env(monkeypatch: pytest.MonkeyPatch):
+    namespace = load_script_globals()
+    should_auto_open_browser = namespace["should_auto_open_browser"]
+    monkeypatch.delenv("AKAIRE_NO_BROWSER", raising=False)
+    monkeypatch.delenv("HTML_REVIEW_NO_BROWSER", raising=False)
+    assert should_auto_open_browser(False) is True
+    assert should_auto_open_browser(True) is False
+    monkeypatch.setenv("AKAIRE_NO_BROWSER", "1")
+    assert should_auto_open_browser(False) is False
+    assert should_auto_open_browser(True) is False
+    monkeypatch.delenv("AKAIRE_NO_BROWSER", raising=False)
+    monkeypatch.setenv("HTML_REVIEW_NO_BROWSER", "1")
+    assert should_auto_open_browser(False) is False
+
+
+def test_90_argparse_help_covers_positionals_and_usage_examples():
+    def help_text(*args: str) -> str:
+        result = subprocess.run([sys.executable, str(SCRIPT), *args, "--help"], capture_output=True, text=True)
+        assert result.returncode == 0
+        return result.stdout
+
+    serve_help = help_text("serve")
+    assert "--no-browser" in serve_help
+    assert "example: akaire serve" in serve_help
+
+    proxy_help = help_text("proxy")
+    assert "--no-browser" in proxy_help
+    assert "example: akaire proxy" in proxy_help
+
+    reply_help = help_text("reply")
+    assert "akaire list" in reply_help
+    assert "c_" in reply_help
+
+    resolve_help = help_text("resolve")
+    assert "akaire list" in resolve_help
+
+    reopen_help = help_text("reopen")
+    assert "akaire list" in reopen_help
+
+    list_help = help_text("list")
+    assert "filter comments by status" in list_help
+
+    export_help = help_text("export")
+    assert "filter comments by status" in export_help
+
+    mcp_help = help_text("mcp")
+    assert "MCP stdio" in mcp_help
+
+
+def test_91_python_version_guard_exits_below_minimum_supported(monkeypatch: pytest.MonkeyPatch):
+    namespace = load_script_globals()
+    check_python_version_support = namespace["check_python_version_support"]
+    with pytest.raises(SystemExit) as excinfo:
+        check_python_version_support((3, 6, 9))
+    assert "3.7" in str(excinfo.value)
+
+
+def test_91b_python_version_guard_warns_between_min_and_tested(monkeypatch: pytest.MonkeyPatch):
+    namespace = load_script_globals()
+    check_python_version_support = namespace["check_python_version_support"]
+    assert check_python_version_support((3, 7, 5)) is not None
+    assert check_python_version_support((3, 8, 10)) is not None
+    assert check_python_version_support((3, 9, 0)) is None
+    assert check_python_version_support((3, 11, 0)) is None
+
+
+def test_92_cli_error_for_missing_comment_has_no_repr_quoting(tmp_path: Path):
+    feedback = tmp_path / "missing.feedback.json"
+    write_feedback(feedback, [])
+    reply_result = subprocess.run(
+        [sys.executable, str(SCRIPT), "reply", str(feedback), "c_missing", "fixed"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert reply_result.returncode == 1
+    assert reply_result.stderr.strip() == "error: comment not found: c_missing"
+    assert "'" not in reply_result.stderr
+
+    resolve_result = subprocess.run(
+        [sys.executable, str(SCRIPT), "resolve", str(feedback), "c_missing"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert resolve_result.returncode == 1
+    assert resolve_result.stderr.strip() == "error: comment not found: c_missing"
+    assert "'" not in resolve_result.stderr
+
+
+def test_93_http_api_error_for_missing_comment_has_no_repr_quoting(tmp_path: Path):
+    proc, port, _html, _feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "DELETE",
+            REVIEW_PREFIX + "/api/comments/c_missing",
+            headers={"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}"},
+        )
+        response = conn.getresponse()
+        data = response.read()
+        conn.close()
+        assert response.status == 404
+        payload = json.loads(data)
+        assert payload["error"] == "comment not found: c_missing"
+        assert "'" not in payload["error"]
+    finally:
+        stop_proc(proc)
+
+
+def test_94_export_headings_are_japanese_for_human_facing_output(tmp_path: Path):
+    feedback = tmp_path / "export_lang.feedback.json"
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c1",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "T",
+                "body": "note",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "export", str(feedback)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "# フィードバック:" in result.stdout
+    assert "- 元ファイル:" in result.stdout
+    assert "- 更新:" in result.stdout
+    assert "- 未解決:" in result.stdout
+    assert "- ルート:" in result.stdout
+
+
+def test_95_onboarding_guide_floating_button_title_and_japanese_tab_labels(tmp_path: Path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "onboarding.html"
+    html_path.write_text(
+        "<!doctype html><html><body><main><p id='target'>Target</p></main></body></html>",
+        encoding="utf-8",
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 620})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector(".akaire-empty")
+                empty_text = page.locator(".akaire-empty").inner_text()
+                assert "コメント追加" in empty_text
+
+                floating_title = page.locator("#akaire-floating-button").get_attribute("title")
+                assert floating_title
+
+                sidebar_title = page.locator("#akaire-sidebar-toggle").get_attribute("title")
+                assert sidebar_title and "]" in sidebar_title
+
+                tab_texts = page.locator(".akaire-tab").all_inner_texts()
+                assert tab_texts == ["未解決", "解決済み", "すべて"]
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)

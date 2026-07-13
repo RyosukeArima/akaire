@@ -36,6 +36,38 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+MIN_SUPPORTED_PYTHON = (3, 7)
+TESTED_MIN_PYTHON = (3, 9)
+
+
+def check_python_version_support(version_info: Optional[Tuple[int, ...]] = None) -> Optional[str]:
+    # Pure function of version_info (defaults to the running interpreter) so the
+    # 3.7/3.8 "untested" boundary is unit-testable without an old interpreter.
+    # Below MIN_SUPPORTED_PYTHON this raises SystemExit instead of returning, so
+    # a plain `akaire ...` invocation fails fast with a readable message rather
+    # than a deep, confusing traceback from later 3.7+-only syntax/typing use.
+    info = tuple((version_info if version_info is not None else sys.version_info)[:2])
+    if info < MIN_SUPPORTED_PYTHON:
+        raise SystemExit(
+            f"akaire requires Python {MIN_SUPPORTED_PYTHON[0]}.{MIN_SUPPORTED_PYTHON[1]}+ "
+            f"({TESTED_MIN_PYTHON[0]}.{TESTED_MIN_PYTHON[1]}+ recommended)"
+        )
+    if info < TESTED_MIN_PYTHON:
+        return (
+            f"[akaire] warning: running on untested Python {info[0]}.{info[1]} "
+            f"(tested on {TESTED_MIN_PYTHON[0]}.{TESTED_MIN_PYTHON[1]}+)"
+        )
+    return None
+
+
+def enforce_python_version(version_info: Optional[Tuple[int, ...]] = None) -> None:
+    message = check_python_version_support(version_info)
+    if message:
+        print(message, file=sys.stderr)
+
+
+enforce_python_version()
+
 VERSION = "1.0.0"
 DEFAULT_PORT = int(os.environ.get("AKAIRE_DEFAULT_PORT", "7777"))
 AUTO_PORT_FALLBACK_ATTEMPTS = 50
@@ -275,6 +307,10 @@ body.akaire-sidebar-collapsed #akaire-panel {
 }
 
 .akaire-card-index.is-resolved {
+  width: auto;
+  min-width: 26px;
+  padding: 0 8px;
+  gap: 4px;
   background: #e2e8f0;
   color: #475569;
 }
@@ -837,6 +873,11 @@ JS = r"""
   const OVERLAY_SELECTOR = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="modal" i], [class*="dialog" i], [class*="overlay" i]';
   const CROSS_ROUTE_JUMP_RETRY_INTERVAL_MS = 120;
   const CROSS_ROUTE_JUMP_RETRY_ATTEMPTS = 5;
+  // Human-facing browser UI stays Japanese end to end; these map the English
+  // status/filter values in the data model to their displayed Japanese labels.
+  const STATUS_LABELS = { open: "未解決", resolved: "解決済み" };
+  const FILTER_LABELS = { open: "未解決", resolved: "解決済み", all: "すべて" };
+  const CONTINUOUS_TRACKING_MAX_MS = 4000;
   let comments = [];
   let filter = "all";
   let selectionMode = false;
@@ -862,6 +903,9 @@ JS = r"""
   let heartbeatTimer = null;
   let pollTimer = null;
   let lastSignature = null;
+  let activeTransitionCount = 0;
+  let continuousTrackingActive = false;
+  let continuousTrackingStartedAt = 0;
 
   if (!tabId) {
     tabId = "tab_" + Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -930,7 +974,7 @@ JS = r"""
     ["open", "resolved", "all"].forEach(function (name) {
       const button = createElement("button", {
         className: "akaire-tab" + (name === "all" ? " is-active" : ""),
-        text: name,
+        text: FILTER_LABELS[name] || name,
         attrs: { type: "button" },
         dataset: { filter: name }
       });
@@ -959,7 +1003,7 @@ JS = r"""
     floatingButton = createElement("button", {
       id: "akaire-floating-button",
       text: "+ コメント追加",
-      attrs: { type: "button", "data-akaire-ui": "1" }
+      attrs: { type: "button", "data-akaire-ui": "1", title: "対象要素をクリックしてコメント（Esc で取消）" }
     });
     floatingButton.addEventListener("click", function () {
       selectionMode ? stopSelectionMode() : startSelectionMode();
@@ -976,8 +1020,12 @@ JS = r"""
     document.addEventListener("scroll", scheduleBadgeRender, { capture: true, passive: true });
     window.addEventListener("scroll", scheduleBadgeRender, { passive: true });
     window.addEventListener("resize", scheduleBadgeRender);
-    document.addEventListener("transitionend", scheduleBadgeRender, true);
-    document.addEventListener("animationend", scheduleBadgeRender, true);
+    document.addEventListener("transitionstart", onContinuousTrackStart, true);
+    document.addEventListener("animationstart", onContinuousTrackStart, true);
+    document.addEventListener("transitionend", onContinuousTrackEnd, true);
+    document.addEventListener("transitioncancel", onContinuousTrackEnd, true);
+    document.addEventListener("animationend", onContinuousTrackEnd, true);
+    document.addEventListener("animationcancel", onContinuousTrackEnd, true);
     window.addEventListener("load", scheduleBadgeRender, { passive: true });
     if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
       document.fonts.ready.then(scheduleBadgeRender).catch(function () {});
@@ -986,6 +1034,59 @@ JS = r"""
       bodyResizeObserver = new ResizeObserver(scheduleBadgeRender);
       bodyResizeObserver.observe(document.body);
     }
+  }
+
+  // A CSS transition/animation only fires transitionend/animationend once it
+  // finishes, so badges pinned to a moving element used to sit at the start
+  // position for the whole duration and "snap" at the end (perceived as lag).
+  // While at least one non-akaire-UI transition/animation is running, run a
+  // continuous rAF loop instead so badges track every intermediate frame.
+  function isAkaireUiTarget(node) {
+    return !!(node && node.nodeType === 1 && node.closest && node.closest("[data-akaire-ui]"));
+  }
+
+  function isSidebarSelfTransition(event) {
+    // akaire's own sidebar-collapse transition runs on document.body itself
+    // (margin-right), which has no [data-akaire-ui] marker to filter out via
+    // isAkaireUiTarget; exclude it explicitly so toggling the sidebar cannot
+    // self-trigger the continuous tracking loop.
+    return event.target === document.body && event.propertyName === "margin-right";
+  }
+
+  function shouldIgnoreTrackingEvent(event) {
+    return isAkaireUiTarget(event.target) || isSidebarSelfTransition(event);
+  }
+
+  function onContinuousTrackStart(event) {
+    if (shouldIgnoreTrackingEvent(event)) return;
+    activeTransitionCount += 1;
+    startContinuousTracking();
+  }
+
+  function onContinuousTrackEnd(event) {
+    if (shouldIgnoreTrackingEvent(event)) return;
+    activeTransitionCount = Math.max(0, activeTransitionCount - 1);
+    scheduleBadgeRender();
+  }
+
+  function startContinuousTracking() {
+    if (continuousTrackingActive) return;
+    continuousTrackingActive = true;
+    continuousTrackingStartedAt = Date.now();
+    continuousTrackingTick();
+  }
+
+  function continuousTrackingTick() {
+    renderBadges();
+    const elapsed = Date.now() - continuousTrackingStartedAt;
+    const stillRunning = activeTransitionCount > 0 && elapsed < CONTINUOUS_TRACKING_MAX_MS;
+    if (!stillRunning) {
+      continuousTrackingActive = false;
+      activeTransitionCount = 0;
+      renderBadges();
+      return;
+    }
+    window.requestAnimationFrame(continuousTrackingTick);
   }
 
   function readSidebarCollapsed() {
@@ -1014,7 +1115,7 @@ JS = r"""
     const totalCount = comments.length;
     sidebarToggleButton.setAttribute("aria-expanded", String(!sidebarCollapsed));
     sidebarToggleButton.setAttribute("aria-label", label);
-    sidebarToggleButton.title = label + " / open " + openCount + ", total " + totalCount;
+    sidebarToggleButton.title = label + "（未解決 " + openCount + " / 合計 " + totalCount + "、] キーで開閉）";
     replaceChildren(sidebarToggleButton);
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
@@ -1145,7 +1246,10 @@ JS = r"""
     renderSidebarToggle();
     replaceChildren(listEl);
     if (!visible.length) {
-      listEl.appendChild(createElement("div", { className: "akaire-empty", text: "表示対象のコメントはありません。" }));
+      const emptyText = comments.length === 0
+        ? "「+ コメント追加」を押して、ページ内の要素をクリックするとコメントできます。"
+        : "このフィルタに一致するコメントはありません。";
+      listEl.appendChild(createElement("div", { className: "akaire-empty", text: emptyText }));
       return;
     }
     const indexById = indexMap();
@@ -1221,9 +1325,10 @@ JS = r"""
       scrollToTarget(card.dataset.commentId);
     });
     const head = createElement("div", { className: "akaire-card-header" });
+    const statusValue = comment.status || "open";
     append(head,
       renderCardIndex(comment, index),
-      createElement("span", { className: "akaire-status " + (comment.status || "open"), text: comment.status || "open" })
+      createElement("span", { className: "akaire-status " + statusValue, text: STATUS_LABELS[statusValue] || statusValue })
     );
     const body = createElement("div", { className: "akaire-card-body" });
     append(body, createElement("code", { className: "akaire-selector", text: comment.selector || "" }));
@@ -1246,7 +1351,7 @@ JS = r"""
       text: "作成: " + formatDate(comment.created_at) + " / 更新: " + formatDate(comment.updated_at)
     }));
     meta.appendChild(createElement("div", {
-      text: "id: " + (comment.id || "") + " / by " + (comment.author || "user")
+      text: "ID: " + (comment.id || "") + " / 投稿者: " + (comment.author || "user")
     }));
     meta.appendChild(createElement("span", {
       className: "akaire-route" + (routeMatches(comment) ? "" : " is-off-route"),
@@ -1274,21 +1379,26 @@ JS = r"""
   }
 
   function renderCardIndex(comment, index) {
+    const text = String(index || "?");
     if ((comment.status || "open") === "resolved") {
+      // Numbering is stable across status changes (see indexMap()), so keep
+      // showing the number alongside the checkmark instead of replacing it:
+      // "#3 resolved" stays referenceable the same way "#3 open" was.
       const marker = createElement("span", {
         className: "akaire-card-index is-resolved",
-        attrs: { "aria-label": "解決済み" }
+        attrs: { "aria-label": "解決済み #" + text }
       });
+      const numberEl = createElement("span", { className: "akaire-card-index-number", text: text });
       const svg = createSvgElement("svg", {
         viewBox: "0 0 16 16",
         "aria-hidden": "true",
         focusable: "false"
       });
       svg.appendChild(createSvgElement("path", { d: "M3.5 8.5 6.6 11.5 12.8 4.5" }));
-      marker.appendChild(svg);
+      append(marker, numberEl, svg);
       return marker;
     }
-    return createElement("span", { className: "akaire-card-index", text: String(index || "?") });
+    return createElement("span", { className: "akaire-card-index", text: text });
   }
 
   function renderQuote(text) {
@@ -1857,10 +1967,12 @@ JS = r"""
   }
 
   function indexMap() {
+    // Numbers a single stable sequence over ALL comments (regardless of
+    // status), so resolving/reopening one comment never renumbers its
+    // siblings. Deleting a comment does shift later numbers down; that is an
+    // accepted tradeoff (no persistent sequence counter is introduced).
     const map = new Map();
-    sortedComments().filter(function (comment) {
-      return (comment.status || "open") === "open";
-    }).forEach(function (comment, idx) {
+    sortedComments().forEach(function (comment, idx) {
       map.set(comment.id, idx + 1);
     });
     return map;
@@ -2582,6 +2694,16 @@ def find_reply(comment: Dict[str, Any], reply_id: str) -> Dict[str, Any]:
     raise KeyError(f"reply not found: {reply_id}")
 
 
+def exc_message(exc: BaseException) -> str:
+    # KeyError.__str__() wraps args[0] in repr(), so str(KeyError("x not found"))
+    # renders as "'x not found'" with stray quotes; every other exception type's
+    # __str__ already returns the plain message. Callers that display find_comment
+    # / find_reply errors to a human or agent should use this instead of str(exc).
+    if isinstance(exc, KeyError) and exc.args:
+        return str(exc.args[0])
+    return str(exc)
+
+
 def filtered_data(data: Dict[str, Any], status: str) -> Dict[str, Any]:
     result = copy.deepcopy(data)
     if status != "all":
@@ -3255,7 +3377,7 @@ class SecureHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.send_error_json(400, str(exc))
         except KeyError as exc:
-            self.send_error_json(404, str(exc))
+            self.send_error_json(404, exc_message(exc))
 
     def do_PATCH(self) -> None:
         if not self._preflight():
@@ -3289,7 +3411,7 @@ class SecureHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.send_error_json(400, str(exc))
         except KeyError as exc:
-            self.send_error_json(404, str(exc))
+            self.send_error_json(404, exc_message(exc))
 
     def do_PUT(self) -> None:
         if not self._preflight():
@@ -3337,7 +3459,7 @@ class SecureHandler(BaseHTTPRequestHandler):
                 return
             self.send_error_json(404, "not found")
         except KeyError as exc:
-            self.send_error_json(404, str(exc))
+            self.send_error_json(404, exc_message(exc))
 
     def do_OPTIONS(self) -> None:
         if not self._preflight():
@@ -3843,6 +3965,35 @@ def report_bind_failure(requested_port: Optional[int], exc: Optional[OSError]) -
         print(f"error: no available port found in {port_range}: {exc}", file=sys.stderr)
 
 
+def should_auto_open_browser(no_browser_flag: bool) -> bool:
+    if no_browser_flag:
+        return False
+    return (os.environ.get("AKAIRE_NO_BROWSER") or os.environ.get("HTML_REVIEW_NO_BROWSER")) != "1"
+
+
+def print_startup_guidance(no_auto_shutdown: bool) -> None:
+    if not no_auto_shutdown:
+        grace_text = f"{AUTO_SHUTDOWN_GRACE_SECONDS:g}"
+        print(f"ブラウザのタブを全て閉じると約{grace_text}秒で自動終了します（--no-auto-shutdown で無効化）")
+    print("ブラウザで「+ コメント追加」を押し、対象要素をクリックしてください")
+    print("停止するには Ctrl+C を押してください")
+
+
+def print_ready_line(mode: str, url: str, port: int, feedback_path: Path, target: Optional[str] = None) -> None:
+    # Machine-readable marker for agents piping/redirecting stdout: emitted last
+    # so it is always preceded by the human-readable banner block above it.
+    payload: Dict[str, Any] = {
+        "akaire": "ready",
+        "mode": mode,
+        "url": url,
+        "port": port,
+        "feedback_json": str(feedback_path),
+    }
+    if target is not None:
+        payload["target"] = target
+    print(json.dumps(payload, ensure_ascii=False))
+
+
 def run_server(args: argparse.Namespace) -> int:
     html_path = real_path(args.html_path)
     if not html_path.is_file():
@@ -3862,7 +4013,9 @@ def run_server(args: argparse.Namespace) -> int:
     warn_non_loopback_bind(args.bind)
     print(f"サーバー起動: {url}")
     print(f"保存先: {feedback_path}")
-    if (os.environ.get("AKAIRE_NO_BROWSER") or os.environ.get("HTML_REVIEW_NO_BROWSER")) != "1":
+    print_startup_guidance(args.no_auto_shutdown)
+    print_ready_line(mode="serve", url=url, port=port, feedback_path=feedback_path)
+    if should_auto_open_browser(args.no_browser):
         webbrowser.open(url)
     ipv6_server = start_ipv6_loopback_server(port, handler) if args.bind == DEFAULT_BIND else None
     try:
@@ -3897,7 +4050,9 @@ def run_proxy(args: argparse.Namespace) -> int:
     if target.has_initial_route:
         print("target_url のパス/クエリ/フラグメントは初期表示にのみ使用され、以降のリクエストは受け取ったパスをそのまま転送します。")
     print(f"保存先: {feedback_path}")
-    if (os.environ.get("AKAIRE_NO_BROWSER") or os.environ.get("HTML_REVIEW_NO_BROWSER")) != "1":
+    print_startup_guidance(args.no_auto_shutdown)
+    print_ready_line(mode="proxy", url=review_url, port=port, feedback_path=feedback_path, target=target.origin_url)
+    if should_auto_open_browser(args.no_browser):
         webbrowser.open(review_url)
     ipv6_server = start_ipv6_loopback_server(port, handler) if args.bind == DEFAULT_BIND else None
     try:
@@ -3980,12 +4135,15 @@ def cmd_export(args: argparse.Namespace) -> int:
     total_comments = data.get("comments", [])
     open_count = sum(1 for item in total_comments if item.get("status") == "open")
     resolved_count = sum(1 for item in total_comments if item.get("status") == "resolved")
+    # Human-facing output (read by a person, not an agent): headings are Japanese
+    # for consistency with the rest of the browser-injected review UI. Status
+    # values in brackets (open/resolved) stay as the raw enum from the data model.
     lines: List[str] = [
-        f"# Feedback: {escape_markdown_inline(data.get('report', ''))}",
+        f"# フィードバック: {escape_markdown_inline(data.get('report', ''))}",
         "",
-        f"- Source: {escape_markdown_inline(data.get('report_path', ''))}",
-        f"- Updated: {format_timestamp(data.get('updated_at', ''))}",
-        f"- Open: {open_count} / Resolved: {resolved_count} / Total: {len(total_comments)}",
+        f"- 元ファイル: {escape_markdown_inline(data.get('report_path', ''))}",
+        f"- 更新: {format_timestamp(data.get('updated_at', ''))}",
+        f"- 未解決: {open_count} / 解決済み: {resolved_count} / 合計: {len(total_comments)}",
         "",
         "---",
         "",
@@ -3999,7 +4157,7 @@ def cmd_export(args: argparse.Namespace) -> int:
                     f"{escape_markdown_inline(comment.get('selector', ''))}"
                 ),
                 "",
-                f"- Route: {escape_markdown_inline(comment.get('route', '/'))}",
+                f"- ルート: {escape_markdown_inline(comment.get('route', '/'))}",
                 "",
                 markdown_quote(comment.get("selected_text", "")),
                 "",
@@ -4094,14 +4252,14 @@ class McpServer:
                 return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "method not found"}}
             return {"jsonrpc": "2.0", "id": msg_id, "result": result}
         except (ValueError, KeyError) as exc:
-            return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": str(exc)}}
+            return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": exc_message(exc)}}
 
     def _start_watch_worker(self, msg_id: Any, params: Dict[str, Any]) -> None:
         def work() -> None:
             try:
                 response = {"jsonrpc": "2.0", "id": msg_id, "result": self.call_tool(params)}
             except (ValueError, KeyError) as exc:
-                response = {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": str(exc)}}
+                response = {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": exc_message(exc)}}
             except Exception as exc:
                 response = {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32603, "message": str(exc)}}
             self._write_response(response)
@@ -4281,8 +4439,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"akaire {VERSION}")
     subparsers = parser.add_subparsers(dest="command")
 
-    serve = subparsers.add_parser("serve", help="serve a local HTML file with review UI")
-    serve.add_argument("html_path")
+    comment_id_help = "comment ID, e.g. c_ab12cd34 (run `akaire list <feedback_json>` to look one up)"
+    status_filter_help = "filter comments by status (default: all)"
+    no_browser_help = "do not automatically open a browser tab (env: AKAIRE_NO_BROWSER=1 also works)"
+
+    serve = subparsers.add_parser(
+        "serve",
+        help="serve a local HTML file with review UI",
+        epilog="example: akaire serve ./report.html --feedback-json ./report.feedback.json",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    serve.add_argument("html_path", help="path to the local HTML report to serve")
     serve.add_argument(
         "--port",
         type=int,
@@ -4294,12 +4461,28 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_BIND,
         help="bind address (default: 127.0.0.1); non-loopback binds expose unauthenticated read/write APIs",
     )
-    serve.add_argument("--feedback-json")
-    serve.add_argument("--no-auto-shutdown", action="store_true")
+    serve.add_argument(
+        "--feedback-json",
+        help="feedback JSON path (default: <html_path stem>.feedback.json next to html_path)",
+    )
+    serve.add_argument(
+        "--no-auto-shutdown",
+        action="store_true",
+        help="keep running after all browser tabs close (default: auto-shutdown once idle)",
+    )
+    serve.add_argument("--no-browser", action="store_true", help=no_browser_help)
     serve.set_defaults(func=run_server)
 
-    proxy = subparsers.add_parser("proxy", help="proxy a local dev server and inject review UI into HTML")
-    proxy.add_argument("target_url")
+    proxy = subparsers.add_parser(
+        "proxy",
+        help="proxy a local dev server and inject review UI into HTML",
+        epilog="example: akaire proxy http://localhost:3000",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    proxy.add_argument(
+        "target_url",
+        help="dev server URL to proxy and inject the review UI into, e.g. http://localhost:3000",
+    )
     proxy.add_argument(
         "--port",
         type=int,
@@ -4316,17 +4499,25 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow proxy targets outside loopback, including private LAN ranges 10/8, 172.16/12, and 192.168/16",
     )
-    proxy.add_argument("--feedback-json")
-    proxy.add_argument("--no-auto-shutdown", action="store_true")
+    proxy.add_argument(
+        "--feedback-json",
+        help="feedback JSON path (default: ./akaire-proxy.feedback.json)",
+    )
+    proxy.add_argument(
+        "--no-auto-shutdown",
+        action="store_true",
+        help="keep running after all browser tabs close (default: auto-shutdown once idle)",
+    )
+    proxy.add_argument("--no-browser", action="store_true", help=no_browser_help)
     proxy.set_defaults(func=run_proxy)
 
     mcp = subparsers.add_parser("mcp", help="run stdio MCP server for a feedback JSON")
-    mcp.add_argument("feedback_json")
+    mcp.add_argument("feedback_json", help="path to the feedback JSON file to serve over the MCP stdio protocol")
     mcp.set_defaults(func=cmd_mcp)
 
     list_cmd = subparsers.add_parser("list", help="print feedback JSON")
-    list_cmd.add_argument("feedback_json")
-    list_cmd.add_argument("--status", choices=["open", "resolved", "all"], default="all")
+    list_cmd.add_argument("feedback_json", help="path to the feedback JSON file to read")
+    list_cmd.add_argument("--status", choices=["open", "resolved", "all"], default="all", help=status_filter_help)
     list_cmd.set_defaults(func=cmd_list)
 
     reply = subparsers.add_parser(
@@ -4335,9 +4526,9 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=AGENT_WORKFLOW_NOTE,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    reply.add_argument("feedback_json")
-    reply.add_argument("comment_id")
-    reply.add_argument("body")
+    reply.add_argument("feedback_json", help="path to the feedback JSON file to update")
+    reply.add_argument("comment_id", help=comment_id_help)
+    reply.add_argument("body", help="reply text")
     reply.add_argument(
         "--author",
         default=DEFAULT_AGENT_AUTHOR,
@@ -4351,18 +4542,18 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=AGENT_WORKFLOW_NOTE,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    resolve.add_argument("feedback_json")
-    resolve.add_argument("comment_id")
+    resolve.add_argument("feedback_json", help="path to the feedback JSON file to update")
+    resolve.add_argument("comment_id", help=comment_id_help)
     resolve.set_defaults(func=cmd_resolve)
 
     reopen = subparsers.add_parser("reopen", help="mark a comment as open")
-    reopen.add_argument("feedback_json")
-    reopen.add_argument("comment_id")
+    reopen.add_argument("feedback_json", help="path to the feedback JSON file to update")
+    reopen.add_argument("comment_id", help=comment_id_help)
     reopen.set_defaults(func=cmd_reopen)
 
     export = subparsers.add_parser("export", help="export feedback as Markdown")
-    export.add_argument("feedback_json")
-    export.add_argument("--status", choices=["open", "resolved", "all"], default="all")
+    export.add_argument("feedback_json", help="path to the feedback JSON file to export")
+    export.add_argument("--status", choices=["open", "resolved", "all"], default="all", help=status_filter_help)
     export.set_defaults(func=cmd_export)
 
     return parser
@@ -4379,6 +4570,14 @@ def normalize_argv(argv: List[str]) -> List[str]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    # Piped/redirected stdout (e.g. `akaire serve ... > out.log`) defaults to
+    # block buffering, so startup lines an agent needs (URL, port, ready line)
+    # can sit unflushed for as long as the server runs. Force line buffering so
+    # every print() flushes immediately regardless of how stdout is connected.
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, ValueError, OSError):
+        pass
     parser = build_parser()
     args = parser.parse_args(normalize_argv(list(sys.argv[1:] if argv is None else argv)))
     if not hasattr(args, "func"):
@@ -4386,7 +4585,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     try:
         return int(args.func(args))
-    except (FileNotFoundError, ValueError, KeyError) as exc:
+    except KeyError as exc:
+        print(f"error: {exc_message(exc)}", file=sys.stderr)
+        return 1
+    except (FileNotFoundError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

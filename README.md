@@ -4,6 +4,8 @@ English summary: akaire is a dependency-free local review loop for attaching bro
 
 ローカルの HTML レポートや稼働中の dev サーバーに、ブラウザ上でクリックして付箋コメントを付け、AI エージェント（Claude Code、Codex など、CLI/MCP を問わず）がそれを読んで修正対応するためのレビューループツールです。
 
+言語について: ブラウザ UI と人間向けメッセージは日本語です。エージェント・機械向けの出力（`--help`、MCP ツール説明、エラー、machine-readable 行）は英語に統一しています。
+
 ## 特徴
 
 - Python 標準ライブラリだけで動く、依存ゼロの単一ファイル
@@ -20,6 +22,7 @@ git clone してリンクを張る方法（更新が `git pull` だけで済む�
 
 ```sh
 git clone https://github.com/OWNER/akaire.git
+mkdir -p ~/.local/bin
 ln -s "$PWD/akaire/akaire" ~/.local/bin/akaire
 akaire --version
 ```
@@ -27,10 +30,19 @@ akaire --version
 単一ファイルだけ取得する方法:
 
 ```sh
+mkdir -p ~/.local/bin
 curl -o ~/.local/bin/akaire https://raw.githubusercontent.com/OWNER/akaire/main/akaire
 chmod +x ~/.local/bin/akaire
 akaire --version
 ```
+
+`akaire: command not found` になる場合は、`~/.local/bin` が PATH に入っていません。次を実行してシェルを開き直してください（bash の場合は `~/.bashrc`）:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
+
+PATH を変更したくない場合は、リンクを張らずに `python3 /path/to/akaire serve ...` と直接実行しても動きます（`python3` コマンドが必要です）。
 
 macOS と Linux をサポートします。Windows はネイティブでは未検証です（コード上はファイルロックを `msvcrt` にフォールバックし、`0600` 権限は実質無効になります。シェバン実行ができないため `python akaire serve ...` のように起動してください）。Windows では WSL2 での利用を推奨します。
 
@@ -50,7 +62,34 @@ akaire proxy http://127.0.0.1:3000 --feedback-json ./app.feedback.json
 
 ブラウザで「+ コメント追加」を押し、対象要素をクリックして付箋コメントを保存します。保存先を明確にし、AI エージェントへ同じパスを渡せるよう、`--feedback-json` の指定を推奨します。
 
+`--feedback-json` を省略した場合の既定は、`serve` は **HTML と同じディレクトリ**の `<名前>.feedback.json`、`proxy` は**カレントディレクトリ**の `akaire-proxy.feedback.json` で、モードによって場所が異なります。また、feedback JSON をリポジトリにコミットしたくない場合は、プロジェクトの `.gitignore` に `*.feedback.json` を追加してください。
+
 ## AI エージェント連携
+
+### エージェントへの頼み方（コピペ例）
+
+コメントを付けたら、エージェントには例えば次のように頼みます:
+
+```
+./report.feedback.json の open コメントを akaire で読んで対応してください。
+直したことを検証してから reply → resolve までお願いします。
+```
+
+MCP 登録済みで常駐対応させたい場合:
+
+```
+akaire の watch_comments で新しいコメントを待ち、来たら対応して reply → resolve してください。
+```
+
+### 起動情報の機械読み取り（ready 行）
+
+`serve` / `proxy` は起動時、人間向けメッセージに続けて機械可読な JSON を1行 stdout に出力します:
+
+```
+{"akaire": "ready", "mode": "serve", "url": "http://localhost:7788/", "port": 7788, "feedback_json": "/abs/path/report.feedback.json"}
+```
+
+`--port` 未指定でポートが自動選択された場合も、この行の `port` / `url` は実際の値です。エージェントがバックグラウンドで起動する場合はこの行をパースしてください（`proxy` では `"target"` キーが加わります）。
 
 ### CLI
 
@@ -134,13 +173,15 @@ akaire は認証機構を持たないローカルツールで、トラストバ�
 
 | 変数 | 用途 | 既定値 |
 | --- | --- | --- |
-| `AKAIRE_NO_BROWSER` | `1` の場合、起動時にブラウザを開かない | 未設定 |
+| `AKAIRE_NO_BROWSER` | `1` の場合、起動時にブラウザを開かない（`--no-browser` フラグと同等） | 未設定 |
 | `AKAIRE_DEFAULT_PORT` | `--port` 未指定時に自動選択を試みる起点ポート（使用中なら +1 ずつ最大50個先まで空きポートを探す） | `7777` |
 | `AKAIRE_SHUTDOWN_GRACE_SECONDS` | 最後の session 終了後に自動終了するまでの猶予秒数 | `10` |
 | `AKAIRE_IDLE_TIMEOUT_SECONDS` | session がない状態、または heartbeat が途絶えた状態のタイムアウト秒数 | `300` |
 | `AKAIRE_HEARTBEAT_SWEEP_SECONDS` | session の失効を確認する間隔（秒） | `15` |
 
 旧 `HTML_REVIEW_*` 変数も後方互換のため有効です。同じ項目の新旧両方を設定した場合は `AKAIRE_*` を優先します。
+
+ブラウザを開かずに起動した場合（`--no-browser` / `AKAIRE_NO_BROWSER=1`）、ブラウザセッションが一度も張られないと `AKAIRE_IDLE_TIMEOUT_SECONDS`（既定300秒）で自動終了します。エージェント用に長時間立てておく場合は `--no-auto-shutdown` を併用してください。
 
 ## ライセンス
 

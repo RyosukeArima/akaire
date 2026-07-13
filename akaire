@@ -81,6 +81,9 @@ ORIGIN_REQUIRED_MESSAGE = (
     "Origin header required for POST/PATCH/DELETE; browser UI requests include it automatically. "
     "For curl or scripts, use the akaire CLI (reply/resolve/reopen) instead of the HTTP API."
 )
+# "user" marks a human; any other matching string is an agent name (claude, codex, cursor, ...).
+AUTHOR_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+DEFAULT_AGENT_AUTHOR = "agent"
 
 
 CSS = r"""
@@ -420,7 +423,7 @@ body.akaire-sidebar-collapsed #akaire-panel {
   background: #eff6ff;
 }
 
-.akaire-reply.claude {
+.akaire-reply.agent {
   border-color: #fed7aa;
   background: #fff7ed;
 }
@@ -832,6 +835,8 @@ JS = r"""
   const STABLE_ATTRS = ["data-testid", "data-test", "data-cy", "data-qa", "aria-label", "name", "role"];
   const HASHY_CLASS = /^(?:css-|sc-|jsx-\d+|ng-|cdk-)|(?:^|[-_])[a-f0-9]{6,}(?:$|[-_])/i;
   const OVERLAY_SELECTOR = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="modal" i], [class*="dialog" i], [class*="overlay" i]';
+  const CROSS_ROUTE_JUMP_RETRY_INTERVAL_MS = 120;
+  const CROSS_ROUTE_JUMP_RETRY_ATTEMPTS = 5;
   let comments = [];
   let filter = "all";
   let selectionMode = false;
@@ -1335,7 +1340,7 @@ JS = r"""
 
   function renderReply(comment, reply) {
     const item = createElement("div", {
-      className: "akaire-reply " + (reply.author || "user"),
+      className: "akaire-reply " + ((reply.author || "user") === "user" ? "user" : "agent"),
       dataset: { replyId: reply.id || "" }
     });
     const head = createElement("div", { className: "akaire-reply-head" });
@@ -1722,7 +1727,10 @@ JS = r"""
 
   function renderBadges() {
     if (!overlayLayer) return;
-    replaceChildren(overlayLayer);
+    const existingBadges = new Map();
+    overlayLayer.querySelectorAll(".akaire-element-badge").forEach(function (badge) {
+      existingBadges.set(badge.dataset.commentId, badge);
+    });
     const overlayRect = overlayLayer.getBoundingClientRect();
     const indexById = indexMap();
     const badgesPerTarget = new Map();
@@ -1735,20 +1743,31 @@ JS = r"""
       if (rect.width === 0 && rect.height === 0) return;
       const stackIndex = badgesPerTarget.get(target) || 0;
       badgesPerTarget.set(target, stackIndex + 1);
-      const badge = createElement("button", {
-        className: "akaire-element-badge",
-        text: String(indexById.get(comment.id) || "?"),
-        attrs: { type: "button", "data-akaire-ui": "1" },
-        dataset: { commentId: comment.id }
-      });
-      badge.style.left = (rect.left - overlayRect.left - 8 + stackIndex * 24) + "px";
-      badge.style.top = (rect.top - overlayRect.top - 8) + "px";
-      badge.addEventListener("click", function (event) {
-        event.preventDefault();
-        event.stopPropagation();
-        focusCard(comment.id);
-      });
-      overlayLayer.appendChild(badge);
+      const commentId = String(comment.id);
+      let badge = existingBadges.get(commentId);
+      if (!badge) {
+        badge = createElement("button", {
+          className: "akaire-element-badge",
+          attrs: { type: "button", "data-akaire-ui": "1" },
+          dataset: { commentId: commentId }
+        });
+        badge.addEventListener("click", function (event) {
+          event.preventDefault();
+          event.stopPropagation();
+          focusCard(badge.dataset.commentId);
+        });
+        overlayLayer.appendChild(badge);
+      }
+      existingBadges.delete(commentId);
+      const text = String(indexById.get(comment.id) || "?");
+      const left = (rect.left - overlayRect.left - 8 + stackIndex * 24) + "px";
+      const top = (rect.top - overlayRect.top - 8) + "px";
+      if (badge.textContent !== text) badge.textContent = text;
+      if (badge.style.left !== left) badge.style.left = left;
+      if (badge.style.top !== top) badge.style.top = top;
+    });
+    existingBadges.forEach(function (badge) {
+      badge.remove();
     });
   }
 
@@ -1779,13 +1798,62 @@ JS = r"""
     const comment = comments.find(function (item) { return item.id === id; });
     if (!comment) return;
     const target = findElementBySelector(comment);
-    if (!target) {
-      focusCard(id);
+    if (target) {
+      flashTarget(target);
       return;
     }
+    if (comment.route && !routeMatches(comment)) {
+      crossRouteJump(comment, id);
+      return;
+    }
+    focusCard(id);
+  }
+
+  function flashTarget(target) {
     target.scrollIntoView({ block: "center", behavior: "smooth" });
     target.classList.add("akaire-flash-target");
     setTimeout(function () { target.classList.remove("akaire-flash-target"); }, 600);
+  }
+
+  // Best-effort cross-route navigation: most SPA routers derive their view
+  // from location.pathname/search and re-render on "popstate", so pushState
+  // + a synthetic popstate event gets us there without a real network
+  // request (serve mode only serves "/" and would 404 on any other path).
+  // The re-render is async, so we poll for the target briefly before giving
+  // up and degrading to the existing focusCard() fallback.
+  function crossRouteJump(comment, id) {
+    let targetUrl;
+    try {
+      targetUrl = crossRouteUrl(comment.route);
+      history.pushState(history.state, "", targetUrl);
+      window.dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
+    } catch (error) {
+      focusCard(id);
+      return;
+    }
+    retryFindAfterJump(comment, id, 0);
+  }
+
+  function crossRouteUrl(route) {
+    let raw = String(route || "/");
+    const hashIndex = raw.indexOf("#");
+    if (hashIndex !== -1) raw = raw.slice(0, hashIndex);
+    return raw || "/";
+  }
+
+  function retryFindAfterJump(comment, id, attempt) {
+    const target = findElementBySelector(comment);
+    if (target) {
+      flashTarget(target);
+      return;
+    }
+    if (attempt >= CROSS_ROUTE_JUMP_RETRY_ATTEMPTS) {
+      focusCard(id);
+      return;
+    }
+    setTimeout(function () {
+      retryFindAfterJump(comment, id, attempt + 1);
+    }, CROSS_ROUTE_JUMP_RETRY_INTERVAL_MS);
   }
 
   function indexMap() {
@@ -2244,9 +2312,104 @@ JS = r"""
 })();
 """
 
+# Rendered for a human page navigation when the proxy upstream is unreachable;
+# machine callers (XHR/curl/agents) keep getting the plain JSON 502 instead.
+# No CSP header is attached to this response, so the inline retry <script> can run.
+PROXY_ERROR_PAGE_TEMPLATE = r"""<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>上流サーバーに接続できません - akaire</title>
+<style>
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #f8fafc;
+    color: #111827;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  .akaire-proxy-error {
+    max-width: 560px;
+    margin: 24px;
+    padding: 28px 30px;
+    background: #ffffff;
+    border: 1px solid #d1d5db;
+    border-radius: 12px;
+    box-shadow: 0 10px 30px rgba(15, 23, 42, .08);
+  }
+  .akaire-proxy-error h1 {
+    margin: 0 0 12px;
+    font-size: 19px;
+  }
+  .akaire-proxy-error p {
+    margin: 8px 0;
+    font-size: 14px;
+    line-height: 1.6;
+    color: #334155;
+  }
+  .akaire-proxy-error code {
+    background: #f1f5f9;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 13px;
+    word-break: break-all;
+  }
+  .akaire-proxy-error-reassure {
+    margin-top: 16px;
+    padding: 12px 14px;
+    border-radius: 8px;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    color: #1d4ed8;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .akaire-proxy-error-retry {
+    margin-top: 12px;
+    font-size: 12px;
+    color: #64748b;
+  }
+</style>
+</head>
+<body>
+<div class="akaire-proxy-error">
+  <h1>上流サーバーに接続できません</h1>
+  <p>接続先: <code>__AKAIRE_PROXY_ORIGIN__</code></p>
+  <p>エラー概要: <code>__AKAIRE_PROXY_ERROR__</code></p>
+  <p>考えられる原因: 開発サーバーが停止中、または再起動中です。</p>
+  <div class="akaire-proxy-error-reassure">
+    これまでのコメントは失われていません（ローカルの feedback JSON に保存済みです）。
+  </div>
+  <p class="akaire-proxy-error-retry">上流の復帰を自動確認中です…復帰したら自動で再読み込みします。</p>
+</div>
+<script>
+(function () {
+  "use strict";
+  function checkUpstream() {
+    fetch(window.location.href, { method: "HEAD", cache: "no-store" })
+      .then(function (response) {
+        if (response.status !== 502) window.location.reload();
+      })
+      .catch(function () {});
+  }
+  window.setInterval(checkUpstream, 2500);
+})();
+</script>
+</body>
+</html>
+"""
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def normalize_author(value: Any) -> str:
+    text = str(value or "")
+    return text if AUTHOR_PATTERN.fullmatch(text) else "user"
 
 
 def format_timestamp(value: str) -> str:
@@ -2521,14 +2684,12 @@ class FeedbackStore:
                 "selected_text": str(payload.get("selected_text", "")).strip(),
                 "body": body,
                 "status": "open",
-                "author": str(payload.get("author") or "user"),
+                "author": normalize_author(payload.get("author")),
                 "created_at": now,
                 "updated_at": now,
                 "replies": [],
                 "element_context": copy.deepcopy(context),
             }
-            if comment["author"] not in {"user", "claude"}:
-                comment["author"] = "user"
             self.data["comments"].append(comment)
             self._save_locked()
             return copy.deepcopy(comment)
@@ -2572,9 +2733,7 @@ class FeedbackStore:
             body = str(payload.get("body", "")).strip()
             if not body:
                 raise ValueError("body is required")
-            author = str(payload.get("author") or "user")
-            if author not in {"user", "claude"}:
-                author = "user"
+            author = normalize_author(payload.get("author"))
             reply = {
                 "id": make_id("r", reply_id_set(comment)),
                 "author": author,
@@ -3270,7 +3429,7 @@ class SecureHandler(BaseHTTPRequestHandler):
             response = conn.getresponse()
         except OSError as exc:
             conn.close()
-            self.send_error_json(502, f"proxy error: {exc}")
+            self.send_proxy_connection_error(exc, target)
             return
         response_headers = [(key, value) for key, value in response.getheaders() if key.lower() not in HOP_BY_HOP_HEADERS]
         content_type = dict((k.lower(), v) for k, v in response_headers).get("content-type", "")
@@ -3308,7 +3467,7 @@ class SecureHandler(BaseHTTPRequestHandler):
                 data = response.read()
             except OSError as exc:
                 conn.close()
-                self.send_error_json(502, f"proxy error: {exc}")
+                self.send_proxy_connection_error(exc, target)
                 return
             conn.close()
             text = data.decode(response.headers.get_content_charset() or "utf-8", errors="replace")
@@ -3375,6 +3534,36 @@ class SecureHandler(BaseHTTPRequestHandler):
     def should_inject_html_response(self) -> bool:
         fetch_dest = self.headers.get("Sec-Fetch-Dest", "").strip().lower()
         return not fetch_dest or fetch_dest == "document"
+
+    def is_document_navigation_request(self) -> bool:
+        # Only a real top-level page load gets the human-friendly HTML error page;
+        # POST/PATCH/etc. and background fetches keep getting plain JSON.
+        if self.command != "GET":
+            return False
+        fetch_dest = self.headers.get("Sec-Fetch-Dest", "").strip().lower()
+        if fetch_dest:
+            return fetch_dest == "document"
+        accept = self.headers.get("Accept", "")
+        return "text/html" in accept.lower()
+
+    def send_proxy_connection_error(self, exc: BaseException, target: "ProxyTarget") -> None:
+        if self.is_document_navigation_request():
+            self.send_proxy_error_page(target, exc)
+        else:
+            self.send_error_json(502, f"proxy error: {exc}")
+
+    def send_proxy_error_page(self, target: "ProxyTarget", exc: BaseException) -> None:
+        body = (
+            PROXY_ERROR_PAGE_TEMPLATE.replace("__AKAIRE_PROXY_ORIGIN__", html.escape(target.origin_url))
+            .replace("__AKAIRE_PROXY_ERROR__", html.escape(str(exc)))
+            .encode("utf-8")
+        )
+        self.send_response(502)
+        self.send_common_headers(cache=False, html_page=True)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def proxy_websocket(self) -> None:
         assert self.proxy_target is not None
@@ -3744,13 +3933,14 @@ def cmd_reply(args: argparse.Namespace) -> int:
     body = args.body.strip()
     if not body:
         raise ValueError("body is required")
+    author = normalize_author(args.author)
 
     def mutate(data: Dict[str, Any]) -> Dict[str, Any]:
         comment = find_comment(data, args.comment_id)
         comment.setdefault("replies", []).append(
             {
                 "id": make_id("r", reply_id_set(comment)),
-                "author": "claude",
+                "author": author,
                 "body": body,
                 "created_at": utc_now(),
             }
@@ -3922,7 +4112,11 @@ class McpServer:
         return [
             {
                 "name": "read_comments",
-                "description": "Read akaire comments from a feedback JSON file.",
+                "description": (
+                    "Read akaire comments from a feedback JSON file. After fixing what an open "
+                    "comment describes, verify the fix, then call reply_comment and resolve_comment "
+                    "(never resolve without replying first)."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {"status": {"type": "string", "enum": ["open", "resolved", "all"], "default": "all"}},
@@ -3932,10 +4126,18 @@ class McpServer:
             },
             {
                 "name": "reply_comment",
-                "description": "Add a claude-authored reply to one comment by id.",
+                "description": (
+                    "Add an agent-authored reply to one comment by id. Call this after implementing "
+                    "AND verifying the fix (build/test/visual check), summarizing what changed, "
+                    "before calling resolve_comment."
+                ),
                 "inputSchema": {
                     "type": "object",
-                    "properties": {"comment_id": {"type": "string"}, "body": {"type": "string", "minLength": 1}},
+                    "properties": {
+                        "comment_id": {"type": "string"},
+                        "body": {"type": "string", "minLength": 1},
+                        "author": {"type": "string", "description": f"agent name, e.g. claude/codex/cursor (default: {DEFAULT_AGENT_AUTHOR})"},
+                    },
                     "required": ["comment_id", "body"],
                     "additionalProperties": False,
                 },
@@ -3943,7 +4145,11 @@ class McpServer:
             },
             {
                 "name": "resolve_comment",
-                "description": "Mark one comment as resolved by id.",
+                "description": (
+                    "Mark one comment as resolved by id. Only call this after reply_comment has "
+                    "summarized the verified fix; never resolve without a prior reply, and leave "
+                    "partial or undecided comments open."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {"comment_id": {"type": "string"}},
@@ -3965,7 +4171,13 @@ class McpServer:
             },
             {
                 "name": "watch_comments",
-                "description": "Long-poll for new user comments/replies. Returns {\"events\": [...], \"count\": N}; one return may contain multiple events. On timeout it returns {\"timeout\": true, \"events\": [], \"count\": 0}, which is not an error; call again.",
+                "description": (
+                    "Long-poll for new user comments/replies. Returns {\"events\": [...], \"count\": N}; "
+                    "one return may contain multiple events. On timeout it returns "
+                    "{\"timeout\": true, \"events\": [], \"count\": 0}, which is not an error; call again. "
+                    "After acting on an event, verify the fix, then call reply_comment and "
+                    "resolve_comment (never resolve without replying first)."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {"timeout_seconds": {"type": "number", "default": 300, "minimum": 1, "maximum": 3600}},
@@ -3981,7 +4193,9 @@ class McpServer:
         if name == "read_comments":
             result = self.read_comments(str(args.get("status", "all")))
         elif name == "reply_comment":
-            result = self.reply_comment(str(args.get("comment_id", "")), str(args.get("body", "")))
+            result = self.reply_comment(
+                str(args.get("comment_id", "")), str(args.get("body", "")), str(args.get("author") or DEFAULT_AGENT_AUTHOR)
+            )
         elif name == "resolve_comment":
             result = self.set_status(str(args.get("comment_id", "")), "resolved")
         elif name == "reopen_comment":
@@ -3998,10 +4212,10 @@ class McpServer:
         data = filtered_data(self.store.all_data(), status)
         return {"comments": data.get("comments", []), "count": len(data.get("comments", []))}
 
-    def reply_comment(self, comment_id: str, body: str) -> Dict[str, Any]:
+    def reply_comment(self, comment_id: str, body: str, author: str = DEFAULT_AGENT_AUTHOR) -> Dict[str, Any]:
         if not comment_id:
             raise ValueError("comment_id is required")
-        return self.store.add_reply(comment_id, {"body": body, "author": "claude"})
+        return self.store.add_reply(comment_id, {"body": body, "author": author})
 
     def set_status(self, comment_id: str, status: str) -> Dict[str, Any]:
         if not comment_id:
@@ -4046,10 +4260,23 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return McpServer(real_path(args.feedback_json)).run()
 
 
+# Shown on --help so any agent driving akaire via the CLI (not just MCP) learns the
+# reply-before-resolve discipline without needing a project-specific AGENTS.md edit.
+AGENT_WORKFLOW_NOTE = (
+    "agent workflow: after implementing and verifying what a comment describes, run\n"
+    '  akaire reply <feedback_json> <comment_id> "..." --author <name>\n'
+    "before\n"
+    "  akaire resolve <feedback_json> <comment_id>\n"
+    "Never resolve without a prior reply; leave partial or undecided comments open."
+)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="akaire",
         description="PR-review style sticky comments for local HTML reports.",
+        epilog=AGENT_WORKFLOW_NOTE,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"akaire {VERSION}")
     subparsers = parser.add_subparsers(dest="command")
@@ -4102,13 +4329,28 @@ def build_parser() -> argparse.ArgumentParser:
     list_cmd.add_argument("--status", choices=["open", "resolved", "all"], default="all")
     list_cmd.set_defaults(func=cmd_list)
 
-    reply = subparsers.add_parser("reply", help="add a claude reply to a comment")
+    reply = subparsers.add_parser(
+        "reply",
+        help="add an agent reply to a comment",
+        epilog=AGENT_WORKFLOW_NOTE,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     reply.add_argument("feedback_json")
     reply.add_argument("comment_id")
     reply.add_argument("body")
+    reply.add_argument(
+        "--author",
+        default=DEFAULT_AGENT_AUTHOR,
+        help=f"author name written on the reply, e.g. claude/codex/cursor (default: {DEFAULT_AGENT_AUTHOR})",
+    )
     reply.set_defaults(func=cmd_reply)
 
-    resolve = subparsers.add_parser("resolve", help="mark a comment as resolved")
+    resolve = subparsers.add_parser(
+        "resolve",
+        help="mark a comment as resolved (only after replying with the verified fix)",
+        epilog=AGENT_WORKFLOW_NOTE,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     resolve.add_argument("feedback_json")
     resolve.add_argument("comment_id")
     resolve.set_defaults(func=cmd_resolve)

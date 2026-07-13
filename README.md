@@ -2,7 +2,7 @@ English summary: akaire is a dependency-free local review loop for attaching bro
 
 # akaire（赤入れ）
 
-ローカルの HTML レポートや稼働中の dev サーバーに、ブラウザ上でクリックして付箋コメントを付け、AI エージェント（Claude Code など）がそれを読んで修正対応するためのレビューループツールです。
+ローカルの HTML レポートや稼働中の dev サーバーに、ブラウザ上でクリックして付箋コメントを付け、AI エージェント（Claude Code、Codex など、CLI/MCP を問わず）がそれを読んで修正対応するためのレビューループツールです。
 
 ## 特徴
 
@@ -56,13 +56,22 @@ akaire proxy http://127.0.0.1:3000 --feedback-json ./app.feedback.json
 
 ```sh
 akaire list ./report.feedback.json --status open
-akaire reply ./report.feedback.json c_abcd1234 "修正しました。確認してください。"
+akaire reply ./report.feedback.json c_abcd1234 "修正しました。確認してください。" --author codex
 akaire resolve ./report.feedback.json c_abcd1234
 akaire reopen ./report.feedback.json c_abcd1234
 akaire export ./report.feedback.json --status all
 ```
 
-`list` はコメント一覧、`reply` は返信追加、`resolve` は解決、`reopen` は再オープン、`export` は Markdown 出力に使います。
+`list` はコメント一覧、`reply` は返信追加、`resolve` は解決、`reopen` は再オープン、`export` は Markdown 出力に使います。`reply` の `--author` は返信を書いたエージェント名（`claude` / `codex` / `cursor` など。省略時は `agent`）を記録します。ブラウザ UI からの人間のコメント・返信は常に `user` として保存されます。`author` は先頭が英数字の32文字以内の文字列のみ有効で、それ以外は `user` にフォールバックします。
+
+### MCP を使わなくても shell から使える
+
+MCP サーバーを立てられない/立てたくないエージェントでも、`akaire list / reply / resolve / reopen` を shell から直接呼び出せばレビューループに参加できます。MCP は便利な選択肢の一つであって必須ではありません。
+
+```sh
+akaire list ./report.feedback.json --status open
+akaire reply ./report.feedback.json c_abcd1234 "対応しました" --author codex
+```
 
 ### MCP（stdio）
 
@@ -72,14 +81,31 @@ Claude Code への登録例:
 claude mcp add akaire -- /absolute/path/to/akaire mcp /absolute/path/to/report.feedback.json
 ```
 
+Codex CLI への登録例（`~/.codex/config.toml`）:
+
+```toml
+[mcp_servers.akaire]
+command = "/absolute/path/to/akaire"
+args = ["mcp", "/absolute/path/to/report.feedback.json"]
+```
+
 利用できる主なツールは次のとおりです。
 
 - `read_comments`: コメントを読む
-- `reply_comment`: コメントへ返信する
+- `reply_comment`: コメントへ返信する（`author` 省略時は `agent`。エージェント名を渡せます）
 - `resolve_comment`: コメントを解決済みにする
 - `watch_comments`: 新しいユーザーコメントと返信を待つ
 
 `watch_comments` は待機中に発生した複数イベントをまとめて返します。timeout になった場合は、継続監視のため再度呼び出してください。
+
+### reply → resolve の規律はツール自身が教える
+
+akaire が提供するのはコメントの読み書きの道具だけで、「読んだら直して返信・解決する」というワークフローを強制する仕組みはありません。とはいえ、各プロジェクトの `AGENTS.md` / `CLAUDE.md` を書き換えてもらうのは利用者に負担を強いるため、**akaire自身が「見れば分かる」形で規律を教えます**。プロジェクト側の設定を追加しなくても、以下のどちらかに触れれば自然に伝わります:
+
+- `akaire --help` / `akaire reply --help` / `akaire resolve --help`: 「reply してから resolve する。reply なしの resolve はしない」という注意書きをコマンド末尾に表示
+- MCP `tools/list`: `reply_comment` / `resolve_comment` / `watch_comments` のツール説明文自体に、検証してから reply → resolve する順序と、resolve 単独禁止の注意を埋め込み済み
+
+これによりCLI/MCPどちらの経路でakaireに触れても、エージェントは既存の `AGENTS.md` を書き換えられていなくても規律を認識できます。プロジェクト固有の追加ルール（コミットハッシュを reply に含める、部分対応時の扱いなど）を明文化したい場合のみ、プロジェクト側の `AGENTS.md` / `CLAUDE.md` に追記してください。
 
 ## セキュリティモデル
 

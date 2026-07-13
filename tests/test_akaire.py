@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import http.client
 import json
+import math
 import os
 import runpy
 import socket
@@ -12,6 +13,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.request import Request, urlopen
 
 import pytest
@@ -407,7 +409,7 @@ def test_02_mcp_tools_read_reply_resolve_reopen(tmp_path: Path):
                 "params": {"name": "reply_comment", "arguments": {"comment_id": "c_one", "body": "Fixed"}},
             },
         )
-        assert "claude" in reply["result"]["content"][0]["text"]
+        assert "agent" in reply["result"]["content"][0]["text"]
         resolved = mcp_request(
             proc,
             {
@@ -1986,6 +1988,258 @@ def test_38_badge_rerenders_after_transition_layout_shift(tmp_path: Path):
         stop_proc(proc)
 
 
+def test_71_badge_node_is_reused_across_comment_set_change(tmp_path: Path):
+    # Regression: renderBadges() used to replaceChildren() the whole overlay on
+    # every call, so any comment-set change (the 4s poll's renderAll) tore down
+    # and recreated ALL badges -> every badge flashed. The fix reconciles: it
+    # reuses the existing badge DOM node keyed by comment id and only updates
+    # position/number. This test tags the existing badge, adds a second comment
+    # (which the poll picks up and re-renders), and asserts the original node
+    # survived (probe intact) while the new badge was added. On the pre-fix code
+    # the tagged node is destroyed and the probe is lost.
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "badge_reuse.html"
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Badge reuse fixture</title>
+</head>
+<body>
+  <main>
+    <p id="target" style="position:fixed;left:120px;top:100px;width:180px;height:40px;">Stable target</p>
+  </main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    feedback = html_path.with_name("badge_reuse.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_reuse",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Stable target",
+                "body": "Keep the badge node stable",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 620})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector(".akaire-element-badge[data-comment-id=\"c_reuse\"]")
+                result = page.evaluate(
+                    """async () => {
+                      const layer = document.getElementById("akaire-overlay-layer");
+                      const orig = layer.querySelector(".akaire-element-badge[data-comment-id=\\"c_reuse\\"]");
+                      orig.__probe = "keep";
+                      const res = await fetch("/__akaire__/api/comments", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ route: "/", selector: "#target", selected_text: "Stable target", body: "second" })
+                      });
+                      const deadline = Date.now() + 9000;
+                      while (Date.now() < deadline && layer.querySelectorAll(".akaire-element-badge").length < 2) {
+                        await new Promise((r) => setTimeout(r, 150));
+                      }
+                      const orig2 = layer.querySelector(".akaire-element-badge[data-comment-id=\\"c_reuse\\"]");
+                      return {
+                        postStatus: res.status,
+                        badgeCount: layer.querySelectorAll(".akaire-element-badge").length,
+                        probeSurvived: !!(orig2 && orig2.__probe === "keep"),
+                        left: orig2 && parseFloat(orig2.style.left),
+                        top: orig2 && parseFloat(orig2.style.top)
+                      };
+                    }"""
+                )
+                assert result["postStatus"] == 201
+                assert result["badgeCount"] == 2
+                assert result["probeSurvived"] is True
+                assert math.isfinite(result["left"])
+                assert math.isfinite(result["top"])
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def _write_cross_route_fixture(html_path: Path) -> None:
+    # Pseudo-SPA with two routes ("/a", "/b"). Route "/a" renders #targetX
+    # synchronously. Route "/b" mounts #targetY only ~250ms after popstate,
+    # simulating an SPA's async re-render so the cross-route retry loop in
+    # scrollToTarget() is actually exercised (not just a same-tick lookup).
+    # The initial replaceState (before akaire's injected script runs) fakes
+    # an initial route of "/a" without a real navigation, since serve mode
+    # only serves "/" and would 404 on a real GET to "/a".
+    html_path.write_text(
+        """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Cross-route jump fixture</title>
+  <script>history.replaceState(history.state, "", "/a");</script>
+</head>
+<body>
+  <main>
+    <div id="viewA">
+      <p id="targetX" style="position:fixed;left:80px;top:80px;width:160px;height:40px;">Target X on A</p>
+    </div>
+    <div id="viewB"></div>
+  </main>
+  <script>
+    window.addEventListener("popstate", function () {
+      var viewA = document.getElementById("viewA");
+      var viewB = document.getElementById("viewB");
+      if (location.pathname === "/b") {
+        viewA.innerHTML = "";
+        setTimeout(function () {
+          viewB.innerHTML = '<p id="targetY" style="position:fixed;left:80px;top:160px;width:160px;height:40px;">Target Y on B</p>';
+        }, 250);
+      } else {
+        viewB.innerHTML = "";
+        viewA.innerHTML = '<p id="targetX" style="position:fixed;left:80px;top:80px;width:160px;height:40px;">Target X on A</p>';
+      }
+    });
+  </script>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+
+
+def _patch_scroll_into_view_probe(page: Any) -> None:
+    page.evaluate(
+        """() => {
+          const calls = [];
+          window.__akaireScrollCalls = calls;
+          const orig = Element.prototype.scrollIntoView;
+          Element.prototype.scrollIntoView = function () {
+            calls.push(this.id || this.tagName);
+            return orig.apply(this, arguments);
+          };
+        }"""
+    )
+
+
+def test_72_card_click_jumps_to_off_route_element_via_history_api(tmp_path: Path):
+    # Regression: scrollToTarget() used to only try findElementBySelector() on
+    # the current route and fall back straight to focusCard() (sidebar flash)
+    # for any comment on a different route. This asserts the best-effort
+    # cross-route jump: pushState + synthetic popstate to the comment's route,
+    # then retry findElementBySelector() until the target mounts.
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "cross_route.html"
+    _write_cross_route_fixture(html_path)
+    feedback = html_path.with_name("cross_route.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_cross",
+                "route": "/b",
+                "selector": "#targetY",
+                "element_context": {"tag": "p", "text": "Target Y on B"},
+                "selected_text": "Target Y on B",
+                "body": "jump to route b",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 620})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector('.akaire-card[data-comment-id="c_cross"]')
+                _patch_scroll_into_view_probe(page)
+                page.click('.akaire-card[data-comment-id="c_cross"] .akaire-selector')
+                page.wait_for_function(
+                    """() => window.__akaireScrollCalls && window.__akaireScrollCalls.includes("targetY")""",
+                    timeout=3000,
+                )
+                assert page.evaluate("() => location.pathname") == "/b"
+                assert page.evaluate("() => !!document.getElementById('targetY')") is True
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
+def test_73_card_click_falls_back_to_focus_card_when_off_route_target_never_appears(tmp_path: Path):
+    # Best-effort navigation must degrade safely: if the popstate-driven route
+    # change happens but the target element never appears (router ignores
+    # popstate, or the selector is simply stale), scrollToTarget() must not
+    # throw and must still fall back to focusCard() (sidebar card flash),
+    # exactly like the pre-existing same-route "not found" behavior.
+    playwright = pytest.importorskip("playwright.sync_api")
+    html_path = tmp_path / "cross_route_missing.html"
+    _write_cross_route_fixture(html_path)
+    feedback = html_path.with_name("cross_route_missing.feedback.json")
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_missing",
+                "route": "/b",
+                "selector": "#does-not-exist",
+                "element_context": {"tag": "p", "text": "zzz_never_rendered_anywhere_zzz"},
+                "selected_text": "never rendered",
+                "body": "jump to route b but selector never mounts",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc, port, _html, _feedback = start_review_server_for_html(html_path, "--no-auto-shutdown")
+    try:
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 900, "height": 620})
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.wait_for_selector('.akaire-card[data-comment-id="c_missing"]')
+                console_errors: list[str] = []
+                page.on("pageerror", lambda exc: console_errors.append(str(exc)))
+                _patch_scroll_into_view_probe(page)
+                page.click('.akaire-card[data-comment-id="c_missing"] .akaire-selector')
+                page.wait_for_function(
+                    """() => document
+                          .querySelector('.akaire-card[data-comment-id="c_missing"]')
+                          .classList.contains("is-focused")""",
+                    timeout=3000,
+                )
+                assert page.evaluate("() => location.pathname") == "/b"
+                assert page.evaluate("() => !!document.getElementById('does-not-exist')") is False
+                assert console_errors == []
+            finally:
+                browser.close()
+    finally:
+        stop_proc(proc)
+
+
 @pytest.fixture()
 def api_echo_server():
     class ApiEchoHandler(BaseHTTPRequestHandler):
@@ -3373,3 +3627,241 @@ def test_70_patch_response_csp_warns_if_any_header_is_unpatchable():
     ]
     _patched_headers, csp_warning = patch_response_csp(response_headers, "TESTNONCE")
     assert csp_warning is True
+
+
+def test_74_proxy_connection_refused_renders_html_error_page_for_document_navigation(tmp_path: Path):
+    closed_port = free_port()
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{closed_port}")
+    try:
+        status, headers, body = get(port, "/", extra_headers={"Sec-Fetch-Dest": "document"})
+        assert status == 502
+        assert "text/html" in headers["content-type"]
+        text = body.decode("utf-8")
+        assert "接続できません" in text
+        assert "失われていません" in text
+        assert "<script>" in text
+        assert "setInterval" in text
+
+        # No Sec-Fetch-Dest (old browser/client) falls back to the Accept header.
+        status2, headers2, body2 = get(port, "/", extra_headers={"Accept": "text/html,*/*"})
+        assert status2 == 502
+        assert "text/html" in headers2["content-type"]
+        assert "接続できません" in body2.decode("utf-8")
+    finally:
+        stop_proc(proc)
+
+
+def test_75_proxy_connection_refused_returns_json_for_machine_clients(tmp_path: Path):
+    closed_port = free_port()
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{closed_port}")
+    try:
+        status, headers, body = get(port, "/", extra_headers={"Accept": "application/json"})
+        assert status == 502
+        assert "application/json" in headers["content-type"]
+        payload = json.loads(body)
+        assert payload["error"].startswith("proxy error:")
+
+        # curl's default Accept: */* with no Sec-Fetch-Dest is also treated as machine.
+        status2, headers2, body2 = get(port, "/", extra_headers={"Accept": "*/*"})
+        assert status2 == 502
+        assert "application/json" in headers2["content-type"]
+
+        # An explicit non-document Sec-Fetch-Dest (e.g. background fetch()) stays JSON too.
+        status3, headers3, body3 = get(port, "/", extra_headers={"Sec-Fetch-Dest": "empty"})
+        assert status3 == 502
+        assert "application/json" in headers3["content-type"]
+    finally:
+        stop_proc(proc)
+
+
+def test_76_proxy_connection_refused_post_stays_json_even_with_document_fetch_dest(tmp_path: Path):
+    closed_port = free_port()
+    proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{closed_port}")
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/",
+            body=b"{}",
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "Sec-Fetch-Dest": "document",
+            },
+        )
+        response = conn.getresponse()
+        data = response.read()
+        headers = {k.lower(): v for k, v in response.getheaders()}
+        conn.close()
+        assert response.status == 502
+        assert "application/json" in headers["content-type"]
+        payload = json.loads(data)
+        assert payload["error"].startswith("proxy error:")
+    finally:
+        stop_proc(proc)
+
+
+def test_77_cli_reply_default_author_is_agent(tmp_path: Path):
+    feedback = tmp_path / "reply.feedback.json"
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c1",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Target",
+                "body": "please fix",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "reply", str(feedback), "c1", "fixed"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["replies"][-1]["author"] == "agent"
+
+
+def test_78_cli_reply_custom_author_is_stored_verbatim(tmp_path: Path):
+    feedback = tmp_path / "reply2.feedback.json"
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c1",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Target",
+                "body": "please fix",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "reply", str(feedback), "c1", "fixed", "--author", "codex"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["replies"][-1]["author"] == "codex"
+
+
+def test_79_invalid_author_pattern_falls_back_to_user(tmp_path: Path):
+    proc, port, _html, _feedback = start_review_server(tmp_path, "--no-auto-shutdown")
+    try:
+        base_payload = {
+            "route": "/",
+            "selector": "#target",
+            "selected_text": "Target copy",
+            "body": "note",
+        }
+
+        status, data = post_json(port, REVIEW_PREFIX + "/api/comments", {**base_payload, "author": "あいうえお"})
+        assert status == 201
+        assert json.loads(data)["author"] == "user"
+
+        status, data = post_json(port, REVIEW_PREFIX + "/api/comments", {**base_payload, "author": "a" * 33})
+        assert status == 201
+        assert json.loads(data)["author"] == "user"
+
+        status, data = post_json(port, REVIEW_PREFIX + "/api/comments", {**base_payload, "author": "-codex"})
+        assert status == 201
+        assert json.loads(data)["author"] == "user"
+
+        status, data = post_json(port, REVIEW_PREFIX + "/api/comments", {**base_payload, "author": "codex"})
+        assert status == 201
+        assert json.loads(data)["author"] == "codex"
+    finally:
+        stop_proc(proc)
+
+
+def test_80_mcp_reply_comment_with_explicit_author(tmp_path: Path):
+    feedback = tmp_path / "mcp_author.feedback.json"
+    write_feedback(
+        feedback,
+        [
+            {
+                "id": "c_one",
+                "route": "/",
+                "selector": "#target",
+                "selected_text": "Target",
+                "body": "Need fix",
+                "status": "open",
+                "author": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "replies": [],
+            }
+        ],
+    )
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "mcp", str(feedback)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        mcp_request(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        reply = mcp_request(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "reply_comment",
+                    "arguments": {"comment_id": "c_one", "body": "fixed via codex", "author": "codex"},
+                },
+            },
+        )
+        payload = mcp_tool_payload(reply)
+        assert payload["replies"][-1]["author"] == "codex"
+    finally:
+        stop_proc(proc)
+
+
+def test_81_mcp_tool_descriptions_teach_reply_before_resolve_discipline(tmp_path: Path):
+    feedback = tmp_path / "empty.feedback.json"
+    write_feedback(feedback, [])
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "mcp", str(feedback)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        mcp_request(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        listed = mcp_request(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        by_name = {tool["name"]: tool["description"] for tool in listed["result"]["tools"]}
+        assert "resolve_comment" in by_name["reply_comment"]
+        assert "reply_comment" in by_name["resolve_comment"]
+        assert "without" in by_name["resolve_comment"].lower()
+    finally:
+        stop_proc(proc)
+
+
+def test_82_cli_help_teaches_reply_before_resolve_discipline():
+    top = subprocess.run([sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True)
+    reply_help = subprocess.run([sys.executable, str(SCRIPT), "reply", "--help"], capture_output=True, text=True)
+    resolve_help = subprocess.run([sys.executable, str(SCRIPT), "resolve", "--help"], capture_output=True, text=True)
+    for result in (top, reply_help, resolve_help):
+        assert result.returncode == 0
+        assert "akaire resolve" in result.stdout
+        assert "Never resolve without a prior reply" in result.stdout

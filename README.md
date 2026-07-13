@@ -16,12 +16,12 @@ English summary: akaire is a dependency-free local review loop for attaching bro
 
 ## インストール
 
-Python 3.9 以降を推奨します（3.7/3.8 でも構文上は動作しますが未検証です。CI は 3.12 で検証しています）。依存パッケージはありません。
+Python 3.9 以降を推奨します（3.7/3.8 でも動作する可能性はありますが未検証で、起動時に警告を表示します。CI は 3.9〜3.14 で検証しています）。依存パッケージはありません。
 
 git clone してリンクを張る方法（更新が `git pull` だけで済むため推奨）:
 
 ```sh
-git clone https://github.com/OWNER/akaire.git
+git clone https://github.com/RyosukeArima/akaire.git
 mkdir -p ~/.local/bin
 ln -s "$PWD/akaire/akaire" ~/.local/bin/akaire
 akaire --version
@@ -31,7 +31,7 @@ akaire --version
 
 ```sh
 mkdir -p ~/.local/bin
-curl -o ~/.local/bin/akaire https://raw.githubusercontent.com/OWNER/akaire/main/akaire
+curl -o ~/.local/bin/akaire https://raw.githubusercontent.com/RyosukeArima/akaire/main/akaire
 chmod +x ~/.local/bin/akaire
 akaire --version
 ```
@@ -182,6 +182,10 @@ akaire は認証機構を持たないローカルツールで、トラストバ�
 旧 `HTML_REVIEW_*` 変数も後方互換のため有効です。同じ項目の新旧両方を設定した場合は `AKAIRE_*` を優先します。
 
 ブラウザを開かずに起動した場合（`--no-browser` / `AKAIRE_NO_BROWSER=1`）、ブラウザセッションが一度も張られないと `AKAIRE_IDLE_TIMEOUT_SECONDS`（既定300秒）で自動終了します。エージェント用に長時間立てておく場合は `--no-auto-shutdown` を併用してください。
+
+## フィードバック
+
+不具合報告・要望は [GitHub Issues](https://github.com/RyosukeArima/akaire/issues) へお寄せください。
 
 ## ライセンス
 

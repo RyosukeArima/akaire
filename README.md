@@ -2,6 +2,8 @@ English summary: akaire is a dependency-free local review loop for attaching bro
 
 # akaire（赤入れ）
 
+[![CI](https://github.com/RyosukeArima/akaire/actions/workflows/ci.yml/badge.svg)](https://github.com/RyosukeArima/akaire/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/RyosukeArima/akaire)](https://github.com/RyosukeArima/akaire/releases)
+
 ローカルの HTML レポートや稼働中の dev サーバーに、ブラウザ上でクリックして付箋コメントを付け、AI エージェント（Claude Code、Codex など、CLI/MCP を問わず）がそれを読んで修正対応するためのレビューループツールです。
 
 言語について: ブラウザ UI と人間向けメッセージは日本語です。エージェント・機械向けの出力（`--help`、MCP ツール説明、エラー、machine-readable 行）は英語に統一しています。

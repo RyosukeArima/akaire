@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install test dependencies
+        run: |
+          pip install pytest pytest-timeout playwright
+          playwright install --with-deps chromium
+      - name: Run tests
+        run: pytest tests/ -v --timeout=120
+
+  test-macos:
+    # Single low-cost macOS job (not a full OS x Python matrix) to catch
+    # macOS-specific regressions (README claims macOS support explicitly).
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: |
+          pip install pytest pytest-timeout playwright
+          # --with-deps installs Linux system libraries (apt) and is not
+          # supported on macOS runners; macos-latest already ships the
+          # native dependencies Playwright's browsers need.
+          playwright install chromium
+      - name: Run tests
+        run: pytest tests/ -v --timeout=120
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install Semgrep
+        run: pip install semgrep==1.169.0
+      - name: Run Semgrep (and verify akaire is actually scanned)
+        run: |
+          semgrep --config=auto --error --scan-unknown-extensions --json --output semgrep-result.json akaire tests/
+          python3 -c "
+          import json
+          data = json.load(open('semgrep-result.json'))
+          scanned = data.get('paths', {}).get('scanned', [])
+          assert 'akaire' in scanned, f'akaire (extensionless file) was not in semgrep scanned paths: {scanned}'
+          print(f'OK: semgrep scanned {len(scanned)} path(s), including akaire: {scanned}')
+          "
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"

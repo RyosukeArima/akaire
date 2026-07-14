@@ -1,0 +1,6 @@
+# Custom semgrepignore: keep this repo minimal, but do NOT use Semgrep's
+# default tests/ exclusion (this repo is a CLI tool + its test suite; both
+# need to be scanned by CI).
+__pycache__/
+.pytest_cache/
+.git/

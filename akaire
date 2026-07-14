@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import socket
+import socketserver
 import ssl
 import string
 import sys
@@ -4002,6 +4003,24 @@ class SecureHandler(BaseHTTPRequestHandler):
         self.send_json(self.store.all_comments(), cache=False, etag=version)
 
 
+def _bind_without_reverse_dns(server: socketserver.TCPServer) -> None:
+    """Bind like HTTPServer.server_bind(), but skip socket.getfqdn(host).
+
+    Reverse DNS lookups can block for several seconds on hosts with slow or
+    broken PTR records (observed on GitHub's macOS runners), and this dev
+    server only needs server_name/server_port for local use, not the FQDN.
+    """
+    socketserver.TCPServer.server_bind(server)
+    host, port = server.server_address[:2]
+    server.server_name = host
+    server.server_port = port
+
+
+class ThreadingHTTPServerNoReverseDNS(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        _bind_without_reverse_dns(self)
+
+
 class IPv6ThreadingHTTPServer(ThreadingHTTPServer):
     address_family = socket.AF_INET6
 
@@ -4010,7 +4029,7 @@ class IPv6ThreadingHTTPServer(ThreadingHTTPServer):
             self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         except OSError:
             pass
-        super().server_bind()
+        _bind_without_reverse_dns(self)
 
 
 class ProxyTarget:
@@ -4146,7 +4165,7 @@ def bind_review_server(
 ) -> Tuple[Optional[ThreadingHTTPServer], int, Optional[Exception]]:
     if requested_port is not None:
         try:
-            server = ThreadingHTTPServer((bind, requested_port), handler)
+            server = ThreadingHTTPServerNoReverseDNS((bind, requested_port), handler)
         except (OSError, OverflowError) as exc:
             return None, requested_port, exc
         return server, server.server_address[1], None
@@ -4156,7 +4175,7 @@ def bind_review_server(
     for offset in range(AUTO_PORT_FALLBACK_ATTEMPTS + 1):
         candidate = DEFAULT_PORT + offset
         try:
-            server = ThreadingHTTPServer((bind, candidate), handler)
+            server = ThreadingHTTPServerNoReverseDNS((bind, candidate), handler)
         except (OSError, OverflowError) as exc:
             last_error = exc
             continue

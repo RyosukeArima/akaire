@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -117,7 +118,16 @@ def start_review_server(
     if env_extra:
         env.update(env_extra)
     proc = subprocess.Popen(
-        [sys.executable, str(SCRIPT), "serve", str(html_path), "--port", str(port), *extra],
+        [
+            sys.executable,
+            str(SCRIPT),
+            "serve",
+            str(html_path),
+            "--port",
+            str(port),
+            "--legacy-overlay",
+            *extra,
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -133,7 +143,16 @@ def start_review_server_for_html(html_path: Path, *extra: str) -> tuple[subproce
     env["AKAIRE_NO_BROWSER"] = "1"
     env["AKAIRE_SHUTDOWN_GRACE_SECONDS"] = "1"
     proc = subprocess.Popen(
-        [sys.executable, str(SCRIPT), "serve", str(html_path), "--port", str(port), *extra],
+        [
+            sys.executable,
+            str(SCRIPT),
+            "serve",
+            str(html_path),
+            "--port",
+            str(port),
+            "--legacy-overlay",
+            *extra,
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -338,6 +357,7 @@ def start_proxy(
             str(port),
             "--feedback-json",
             str(feedback),
+            "--legacy-overlay",
             *extra,
         ],
         stdout=subprocess.PIPE,
@@ -368,7 +388,7 @@ def mcp_tool_payload(response: dict) -> dict:
 
 def test_01_mcp_stdio_server_starts(tmp_path: Path):
     version = subprocess.run([str(SCRIPT), "--version"], check=True, capture_output=True, text=True)
-    assert version.stdout.strip() == "akaire 1.0.0"
+    assert version.stdout.strip() == "akaire 1.1.0"
     feedback = tmp_path / "mcp.feedback.json"
     write_feedback(feedback, [])
     proc = subprocess.Popen(
@@ -925,17 +945,17 @@ def test_19_multiple_tabs_only_shutdown_after_all_closed(tmp_path: Path):
     assert proc.returncode == 0
 
 
-def test_20_proxy_html_sets_x_frame_options_deny(tmp_path: Path, target_server: int):
+def test_20_proxy_html_allows_only_same_origin_framing(tmp_path: Path, target_server: int):
     proc, port, _feedback = start_proxy(tmp_path, f"http://127.0.0.1:{target_server}")
     try:
         status, headers, body = get(port)
         assert status == 200
-        assert headers["x-frame-options"] == "DENY"
+        assert headers["x-frame-options"] == "SAMEORIGIN"
         assert b"akaire-script" in body
 
         status, headers, body = get(port, "/xfo-sameorigin")
         assert status == 200
-        assert headers["x-frame-options"] == "DENY"
+        assert headers["x-frame-options"] == "SAMEORIGIN"
         assert b"akaire-script" in body
     finally:
         stop_proc(proc)
@@ -1216,7 +1236,7 @@ def test_30_proxy_skips_akaire_injection_for_iframe_fetch_dest(tmp_path: Path, t
         status, headers, body = get(port, "/", extra_headers={"Sec-Fetch-Dest": "document"})
         assert status == 200
         assert b"akaire-script" in body
-        assert headers["x-frame-options"] == "DENY"
+        assert headers["x-frame-options"] == "SAMEORIGIN"
 
         status, _headers, body = get(port)
         assert status == 200
@@ -4508,7 +4528,7 @@ def test_100_invalid_akaire_env_values_fall_back_to_defaults_without_crashing():
         )
         assert result.returncode == 0, (extra_env, result.stderr)
         assert "Traceback" not in result.stderr, (extra_env, result.stderr)
-        assert result.stdout.strip() == "akaire 1.0.0"
+        assert result.stdout.strip() == "akaire 1.1.0"
 
 
 def test_101_html_review_prefixed_env_vars_no_longer_affect_idle_timeout(tmp_path: Path):
@@ -5564,3 +5584,228 @@ def test_129_bind_review_server_does_not_perform_reverse_dns_lookup(monkeypatch:
     assert server is not None, err
     assert port > 0
     server.server_close()
+
+
+def test_130_shell_html_uses_real_route_and_has_panel_adoption_contract() -> None:
+    namespace = load_script_globals()
+    rendered = namespace["shell_html"]("/reports/detail?sort=new#summary")
+    assert 'id="akaire-content-frame"' in rendered
+    assert 'src="/reports/detail?sort=new#summary"' in rendered
+    assert 'document.querySelectorAll("#akaire-panel,#akaire-sidebar-toggle")' in rendered
+    assert "frame.contentWindow.__akaireToggleSidebar" in rendered
+    assert "history.replaceState" in rendered
+    assert "setInterval(syncRoute,250)" in rendered
+    assert "textarea.ownerDocument.activeElement === textarea" in namespace["JS"]
+
+
+def test_131_frame_route_validation_rejects_external_and_protocol_relative_urls() -> None:
+    namespace = load_script_globals()
+    validate = namespace["validate_frame_route"]
+    assert validate("/safe/path?q=1#section") == "/safe/path?q=1#section"
+    assert namespace["shell_route_from_request"]("/search?path=owned-by-app") == "/search?path=owned-by-app"
+    assert namespace["shell_route_from_request"]("/?path=%2Finitial%3Ftab%3Dall") == "/initial?tab=all"
+    assert namespace["frame_route_from_request"]("/viewer?path=/docs/a") == "/viewer?path=/docs/a"
+    assert namespace["frame_route_from_request"]("/?path=/docs/a") == "/?path=/docs/a"
+    for unsafe in ("https://evil.example/", "//evil.example/", "javascript:alert(1)", "/ok\nInjected"):
+        with pytest.raises(ValueError, match="invalid frame path"):
+            validate(unsafe)
+
+
+def test_132_default_serve_returns_shell_and_same_origin_frame_content(tmp_path: Path) -> None:
+    namespace = load_script_globals()
+    html_path = tmp_path / "shell.html"
+    html_path.write_text(
+        "<!doctype html><html><head><script>window.earlyPath=location.pathname</script>"
+        "<link rel='stylesheet' href='assets/app.css'></head><body><main id='target'>Target</main></body></html>",
+        encoding="utf-8",
+    )
+    server, thread, port, _store = start_inprocess_server(namespace, html_path)
+    try:
+        status, headers, body = get(port, "/?path=%2Freports%2Ftoday%3Fview%3Dfull")
+        text = body.decode()
+        assert status == 200
+        assert headers["x-frame-options"] == "SAMEORIGIN"
+        assert headers["content-security-policy"] == "frame-ancestors 'self'"
+        assert 'id="akaire-content-frame"' in text
+        assert 'src="/reports/today?view=full"' in text
+        assert 'id="akaire-panel"' not in text
+
+        status, frame_headers, frame_body = get(
+            port,
+            "/reports/today?view=full",
+            extra_headers={"Sec-Fetch-Dest": "iframe", "Accept": "text/html"},
+        )
+        frame_text = frame_body.decode()
+        assert status == 200
+        assert frame_headers["x-frame-options"] == "SAMEORIGIN"
+        assert frame_headers["content-security-policy"] == "frame-ancestors 'self'"
+        assert "window.__AKAIRE_FRAME_MODE__=true" in frame_text
+        assert frame_text.index("akaire-frame-config") < frame_text.index("window.earlyPath")
+        assert "<base " not in frame_text  # the real route already provides the correct dynamic base URL
+        assert 'id="akaire-panel"' not in frame_text  # created at runtime, never server-rendered
+        assert "akaire-script" in frame_text
+
+        status, _headers, collision_body = get(
+            port,
+            "/viewer?path=/docs/a",
+            extra_headers={"Sec-Fetch-Dest": "iframe", "Accept": "text/html"},
+        )
+        collision_text = collision_body.decode()
+        assert status == 200
+        assert 'history.replaceState(history.state,"","/viewer?path=/docs/a")' in collision_text
+    finally:
+        stop_inprocess_server(server, thread)
+
+
+def test_133_internal_frame_endpoint_preserves_path_query_and_rejects_external_path(tmp_path: Path) -> None:
+    namespace = load_script_globals()
+    html_path = tmp_path / "frame.html"
+    html_path.write_text("<!doctype html><html><head></head><body>Frame target</body></html>", encoding="utf-8")
+    server, thread, port, _store = start_inprocess_server(namespace, html_path)
+    try:
+        route = urllib.parse.quote("/nested/page?a=1&b=two#part", safe="")
+        status, headers, body = get(port, f"/__akaire__/frame?path={route}")
+        assert status == 200
+        assert headers["x-frame-options"] == "SAMEORIGIN"
+        assert b"Frame target" in body
+        assert b"history.replaceState" in body
+        assert b'<base href="/nested/page?a=1&amp;b=two">' in body
+
+        unsafe = urllib.parse.quote("https://evil.example/", safe="")
+        status, _headers, body = get(port, f"/__akaire__/frame?path={unsafe}")
+        assert status == 400
+        assert json.loads(body)["error"] == "invalid frame path"
+    finally:
+        stop_inprocess_server(server, thread)
+
+
+def test_134_legacy_overlay_flag_keeps_direct_injection(tmp_path: Path) -> None:
+    namespace = load_script_globals()
+    html_path = tmp_path / "legacy.html"
+    html_path.write_text("<!doctype html><html><body>Legacy target</body></html>", encoding="utf-8")
+    store = namespace["FeedbackStore"](tmp_path / "legacy.feedback.json", "legacy", str(html_path))
+    shutdown = namespace["AutoShutdownState"](enabled=False)
+    handler = namespace["make_handler"](
+        store, "127.0.0.1", shutdown, html_path=html_path, legacy_overlay=True
+    )
+    server, port, err = namespace["bind_review_server"]("127.0.0.1", free_port(), handler)
+    assert server is not None, err
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, headers, body = get(port)
+        assert status == 200
+        assert b"Legacy target" in body
+        assert b"akaire-script" in body
+        assert b"akaire-content-frame" not in body
+        assert headers["x-frame-options"] == "SAMEORIGIN"
+    finally:
+        stop_inprocess_server(server, thread)
+
+
+def test_135_shell_rejects_external_origin_but_allows_same_origin(tmp_path: Path) -> None:
+    namespace = load_script_globals()
+    html_path = tmp_path / "origin.html"
+    html_path.write_text("<!doctype html><html><body>Origin</body></html>", encoding="utf-8")
+    server, thread, port, _store = start_inprocess_server(namespace, html_path)
+    try:
+        status, _headers, body = get(port, extra_headers={"Origin": "https://evil.example"})
+        assert status == 403
+        assert json.loads(body)["error"] == "origin not allowed"
+
+        origin = f"http://127.0.0.1:{port}"
+        status, headers, body = get(port, extra_headers={"Origin": origin})
+        assert status == 200
+        assert headers["access-control-allow-origin"] == origin
+        assert headers["x-frame-options"] == "SAMEORIGIN"
+        assert b"akaire-content-frame" in body
+    finally:
+        stop_inprocess_server(server, thread)
+
+
+def test_136_help_exposes_legacy_overlay_for_serve_and_proxy() -> None:
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "serve", "--help"], capture_output=True, text=True, check=True
+    )
+    assert "--legacy-overlay" in result.stdout
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "proxy", "--help"], capture_output=True, text=True, check=True
+    )
+    assert "--legacy-overlay" in result.stdout
+
+
+def test_137_default_proxy_returns_shell_and_injects_its_same_origin_frame(
+    tmp_path: Path, target_server: int
+) -> None:
+    namespace = load_script_globals()
+    store = namespace["FeedbackStore"](tmp_path / "shell-proxy.feedback.json", "proxy", "target")
+    shutdown = namespace["AutoShutdownState"](enabled=False)
+    target = namespace["ProxyTarget"](f"http://127.0.0.1:{target_server}", False)
+    handler = namespace["make_handler"](
+        store, "127.0.0.1", shutdown, proxy_target=target, legacy_overlay=False
+    )
+    server, port, err = namespace["bind_review_server"]("127.0.0.1", free_port(), handler)
+    assert server is not None, err
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, headers, body = get(port)
+        assert status == 200
+        assert headers["x-frame-options"] == "SAMEORIGIN"
+        assert headers["content-security-policy"] == "frame-ancestors 'self'"
+        assert b"akaire-content-frame" in body
+        assert b"Proxy Target" not in body
+
+        status, frame_headers, frame_body = get(
+            port, "/", extra_headers={"Sec-Fetch-Dest": "iframe", "Accept": "text/html"}
+        )
+        assert status == 200
+        assert frame_headers["x-frame-options"] == "SAMEORIGIN"
+        assert b"Proxy Target" in frame_body
+        assert b"akaire-script" in frame_body
+        assert b"window.__AKAIRE_FRAME_MODE__=true" in frame_body
+        assert b"akaire-content-frame" not in frame_body
+
+        endpoint = "/__akaire__/frame?path=" + urllib.parse.quote("/?from=endpoint#section", safe="")
+        status, endpoint_headers, endpoint_body = get(port, endpoint)
+        assert status == 200
+        assert endpoint_headers["x-frame-options"] == "SAMEORIGIN"
+        assert b"Proxy Target" in endpoint_body
+        assert b"akaire-script" in endpoint_body
+        assert b'<base href="/?from=endpoint">' in endpoint_body
+    finally:
+        stop_inprocess_server(server, thread)
+
+
+def test_138_proxy_frame_rewrites_every_upstream_csp_frame_ancestor_to_self(
+    tmp_path: Path, csp_multi_server: int
+) -> None:
+    namespace = load_script_globals()
+    store = namespace["FeedbackStore"](tmp_path / "csp-shell.feedback.json", "proxy", "target")
+    shutdown = namespace["AutoShutdownState"](enabled=False)
+    target = namespace["ProxyTarget"](f"http://127.0.0.1:{csp_multi_server}", False)
+    handler = namespace["make_handler"](store, "127.0.0.1", shutdown, proxy_target=target)
+    server, port, err = namespace["bind_review_server"]("127.0.0.1", free_port(), handler)
+    assert server is not None, err
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "GET",
+            "/",
+            headers={"Host": f"127.0.0.1:{port}", "Sec-Fetch-Dest": "iframe", "Accept": "text/html"},
+        )
+        response = conn.getresponse()
+        body = response.read()
+        csp_values = response.msg.get_all("Content-Security-Policy")
+        conn.close()
+        assert response.status == 200
+        assert b"akaire-script" in body
+        assert csp_values is not None
+        assert len(csp_values) == 3  # akaire policy plus both independently enforced upstream policies
+        assert all("frame-ancestors 'self'" in value for value in csp_values)
+        assert all("frame-ancestors 'none'" not in value for value in csp_values)
+        assert any("'nonce-" in value for value in csp_values)
+    finally:
+        stop_inprocess_server(server, thread)

@@ -100,7 +100,7 @@ def _env_positive_float(name: str, default: float) -> float:
     return value
 
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_PORT = _env_int("AKAIRE_DEFAULT_PORT", 7777, 1, 65535)
 AUTO_PORT_FALLBACK_ATTEMPTS = 50
 DEFAULT_BIND = "127.0.0.1"
@@ -129,6 +129,7 @@ LOCAL_HOST_RE = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$", re.
 LOCAL_ORIGIN_RE = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$", re.IGNORECASE)
 STATE_CHANGING_METHODS = {"POST", "PATCH", "DELETE"}
 REVIEW_PATH_PREFIX = "/__akaire__"
+FRAME_SUBPATH = "/frame"
 ORIGIN_REQUIRED_MESSAGE = (
     "Origin header required for POST/PATCH/DELETE; browser UI requests include it automatically. "
     "For curl or scripts, use the akaire CLI (reply/resolve/reopen) instead of the HTTP API."
@@ -151,6 +152,14 @@ body.akaire-active-body {
 
 body.akaire-active-body.akaire-sidebar-collapsed {
   margin-right: 0 !important;
+}
+
+body.akaire-active-body.akaire-frame-body {
+  margin-right: 0 !important;
+}
+
+body.akaire-frame-body #akaire-floating-button {
+  right: 18px;
 }
 
 #akaire-panel,
@@ -935,8 +944,10 @@ JS = r"""
   function init() {
     sidebarCollapsed = readSidebarCollapsed();
     document.body.classList.add("akaire-active-body");
+    if (window.__AKAIRE_FRAME_MODE__) document.body.classList.add("akaire-frame-body");
     document.body.classList.toggle("akaire-sidebar-collapsed", sidebarCollapsed);
     createShell();
+    if (window.__AKAIRE_FRAME_MODE__) exposeFrameBridge();
     bindSelectionEvents();
     bindSessionEvents();
     bindRouteEvents();
@@ -1120,12 +1131,21 @@ JS = r"""
   function setSidebarCollapsed(collapsed) {
     sidebarCollapsed = Boolean(collapsed);
     document.body.classList.toggle("akaire-sidebar-collapsed", sidebarCollapsed);
+    if (window.__AKAIRE_FRAME_MODE__ && window.parent !== window && window.parent.__akaireSetSidebarCollapsed) {
+      try { window.parent.__akaireSetSidebarCollapsed(sidebarCollapsed); } catch (error) {}
+    }
     try { window.localStorage.setItem(SIDEBAR_STORAGE_KEY, sidebarCollapsed ? "1" : "0"); } catch (error) {}
     renderSidebarToggle();
   }
 
   function toggleSidebar() {
     setSidebarCollapsed(!sidebarCollapsed);
+  }
+
+  function exposeFrameBridge() {
+    window.__akaireToggleSidebar = toggleSidebar;
+    window.__akaireSetSidebarCollapsed = setSidebarCollapsed;
+    window.__akaireGetSidebarCollapsed = function () { return sidebarCollapsed; };
   }
 
   function renderSidebarToggle() {
@@ -1297,7 +1317,7 @@ JS = r"""
           value: textarea.value,
           selectionStart: textarea.selectionStart,
           selectionEnd: textarea.selectionEnd,
-          focused: document.activeElement === textarea
+          focused: textarea.ownerDocument.activeElement === textarea
         };
       }
     }
@@ -1918,7 +1938,7 @@ JS = r"""
     let card = listEl.querySelector("[data-comment-id=\"" + cssEscape(id) + "\"]");
     if (!card) {
       filter = "all";
-      document.querySelectorAll(".akaire-tab").forEach(function (tab) {
+      panelEl.querySelectorAll(".akaire-tab").forEach(function (tab) {
         tab.classList.toggle("is-active", tab.dataset.filter === "all");
       });
       renderList();
@@ -3246,6 +3266,30 @@ def patch_response_csp(response_headers: List[Tuple[str, str]], nonce: str) -> T
     return patched_headers, csp_warning
 
 
+def allow_same_origin_frame_ancestors(response_headers: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """Make every upstream CSP permit only akaire's same-origin shell frame.
+
+    Multiple CSP headers are intersected by browsers, so leaving even one
+    ``frame-ancestors 'none'`` would still block the frame.
+    """
+    updated: List[Tuple[str, str]] = []
+    for key, value in response_headers:
+        if key.lower() != "content-security-policy":
+            updated.append((key, value))
+            continue
+        directives = [part.strip() for part in value.split(";") if part.strip()]
+        replaced = False
+        for index, directive in enumerate(directives):
+            tokens = directive.split()
+            if tokens and tokens[0].lower() == "frame-ancestors":
+                directives[index] = "frame-ancestors 'self'"
+                replaced = True
+        if not replaced:
+            directives.append("frame-ancestors 'self'")
+        updated.append((key, "; ".join(directives)))
+    return updated
+
+
 def patch_meta_csp(html_text: str, nonce: str) -> Tuple[str, bool]:
     warning = False
 
@@ -3282,9 +3326,31 @@ def force_utf8_meta_charset(html_text: str) -> str:
     return META_CHARSET_RE.sub(lambda match: match.group(1) + "utf-8", html_text)
 
 
-def inject_assets(html_text: str, nonce: Optional[str] = None, csp_warning: bool = False) -> Tuple[str, str, bool]:
+def inject_assets(
+    html_text: str,
+    nonce: Optional[str] = None,
+    csp_warning: bool = False,
+    frame_route: Optional[str] = None,
+    add_frame_base: bool = False,
+) -> Tuple[str, str, bool]:
     nonce = nonce or secrets.token_urlsafe(16)
     html_text, meta_warning = patch_meta_csp(html_text, nonce)
+    if frame_route is not None:
+        route_json = json.dumps(frame_route, ensure_ascii=False).replace("</", "<\\/")
+        head_bootstrap = (
+            f'<script id="akaire-frame-config" nonce="{nonce}">'
+            f'window.__AKAIRE_FRAME_MODE__=true;history.replaceState(history.state,"",{route_json});'
+            "</script>\n"
+        )
+        if add_frame_base and not re.search(r"<base\b", html_text, flags=re.IGNORECASE):
+            base_url = urllib.parse.urlsplit(frame_route)
+            base_target = urllib.parse.urlunsplit(("", "", base_url.path or "/", base_url.query, ""))
+            head_bootstrap += f'<base href="{html.escape(base_target, quote=True)}">\n'
+        head_match = re.search(r"<head\b[^>]*>", html_text, flags=re.IGNORECASE)
+        if head_match:
+            html_text = html_text[:head_match.end()] + "\n" + head_bootstrap + html_text[head_match.end():]
+        else:
+            html_text = head_bootstrap + html_text
     warning = csp_warning or meta_warning
     banner = (
         '<div id="akaire-csp-banner" data-akaire-ui="1">'
@@ -3310,6 +3376,71 @@ def inject_assets(html_text: str, nonce: Optional[str] = None, csp_warning: bool
     if html_match:
         return html_text[: html_match.start()] + bundle + html_text[html_match.start() :], nonce, warning
     return html_text + bundle, nonce, warning
+
+
+def validate_frame_route(value: str) -> str:
+    route = str(value or "/")
+    if any(ord(char) < 32 for char in route):
+        raise ValueError("invalid frame path")
+    parsed = urllib.parse.urlsplit(route)
+    if parsed.scheme or parsed.netloc or not parsed.path.startswith("/") or parsed.path.startswith("//"):
+        raise ValueError("invalid frame path")
+    return urllib.parse.urlunsplit(("", "", parsed.path, parsed.query, parsed.fragment))
+
+
+def shell_route_from_request(request_target: str) -> str:
+    parsed = urllib.parse.urlsplit(request_target)
+    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    # ``path`` is shell metadata only at the shell root. Application routes are
+    # otherwise free to use their own query parameter with that common name.
+    if parsed.path in {"", "/"} and "path" in query:
+        return validate_frame_route(query["path"][-1])
+    return validate_frame_route(urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, parsed.fragment)))
+
+
+def frame_route_from_request(request_target: str) -> str:
+    """Preserve the application's complete route inside the content frame."""
+    parsed = urllib.parse.urlsplit(request_target)
+    return validate_frame_route(
+        urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, parsed.fragment))
+    )
+
+
+def shell_html(route: str) -> str:
+    safe_route = validate_frame_route(route)
+    # The real route keeps relative assets and early application scripts on the
+    # same URL they would observe without akaire.
+    frame_src = safe_route
+    # Full review CSS is present in the shell because the panel nodes are adopted
+    # from the same-origin frame after their listeners have been attached there.
+    return """<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>akaire</title><style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden}body.akaire-shell-host{margin:0!important;background:#fff}
+#akaire-content-frame{position:fixed;inset:0 var(--akaire-panel-width) 0 0;width:auto;height:100%;border:0;transition:right 180ms ease;background:#fff}
+body.akaire-sidebar-collapsed #akaire-content-frame{right:0}
+body.akaire-shell-host #akaire-floating-button,body.akaire-shell-host #akaire-overlay-layer,body.akaire-shell-host #akaire-modal-backdrop{display:none!important}
+""" + CSS + """
+</style></head><body class="akaire-shell-host">
+<iframe id="akaire-content-frame" name="akaire-content" title="レビュー対象ページ" src=\"""" + html.escape(frame_src, quote=True) + """\"></iframe>
+<script>
+(function(){"use strict";
+const frame=document.getElementById("akaire-content-frame");let routeTimer=null;
+function setCollapsed(value){document.body.classList.toggle("akaire-sidebar-collapsed",Boolean(value));}
+window.__akaireSetSidebarCollapsed=setCollapsed;
+function syncRoute(){try{const loc=frame.contentWindow.location;const route=loc.pathname+loc.search+loc.hash;if(route.indexOf("/__akaire__/frame")===0)return;const url=new URL(window.location.href);url.pathname="/";url.search="";url.hash="";url.searchParams.set("path",route);history.replaceState(history.state,"",url.pathname+url.search);}catch(error){}}
+function adoptPanel(){
+  let doc;try{doc=frame.contentDocument;}catch(error){return;}
+  if(!doc)return;const panel=doc.getElementById("akaire-panel");const toggle=doc.getElementById("akaire-sidebar-toggle");
+  document.querySelectorAll("#akaire-panel,#akaire-sidebar-toggle").forEach(function(node){node.remove();});
+  if(panel)document.body.appendChild(panel);if(toggle)document.body.appendChild(toggle);
+  try{setCollapsed(Boolean(frame.contentWindow.__akaireGetSidebarCollapsed&&frame.contentWindow.__akaireGetSidebarCollapsed()));}catch(error){}
+  syncRoute();if(routeTimer)clearInterval(routeTimer);routeTimer=setInterval(syncRoute,250);
+}
+frame.addEventListener("load",function(){window.setTimeout(adoptPanel,0);});
+document.addEventListener("keydown",function(event){if(event.key!=="]"||/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName)||event.target.isContentEditable)return;try{if(frame.contentWindow.__akaireToggleSidebar){event.preventDefault();frame.contentWindow.__akaireToggleSidebar();}}catch(error){};});
+})();
+</script></body></html>"""
 
 
 def enable_tcp_keepalive(sock: socket.socket) -> None:
@@ -3443,6 +3574,7 @@ class SecureHandler(BaseHTTPRequestHandler):
     html_path: Optional[Path] = None
     shutdown_state: AutoShutdownState
     proxy_target: Optional["ProxyTarget"] = None
+    legacy_overlay = False
     server_version = f"akaire/{VERSION}"
     warned_encoded_html = False
     timeout = 30
@@ -3486,12 +3618,28 @@ class SecureHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         sub = review_subpath(parsed.path)
         if sub is not None:
-            if sub == "/api/comments":
+            if sub == FRAME_SUBPATH and not self.legacy_overlay:
+                try:
+                    route = validate_frame_route(
+                        urllib.parse.parse_qs(parsed.query, keep_blank_values=True).get("path", ["/"])[-1]
+                    )
+                except ValueError as exc:
+                    self.send_error_json(400, str(exc))
+                    return
+                self.send_frame(route, add_frame_base=True)
+            elif sub == "/api/comments":
                 self.send_comments()
             else:
                 self.send_error_json(404, "not found")
             return
-        if parsed.path == "/" and self.html_path is not None:
+        if not self.legacy_overlay and self.is_frame_navigation_request():
+            self.send_frame(frame_route_from_request(self.path))
+        elif not self.legacy_overlay and (parsed.path == "/" or self.is_document_navigation_request()):
+            try:
+                self.send_shell(shell_route_from_request(self.path))
+            except ValueError as exc:
+                self.send_error_json(400, str(exc))
+        elif parsed.path == "/" and self.html_path is not None:
             self.send_html()
         elif self.proxy_target is not None:
             self.proxy_request()
@@ -3636,13 +3784,42 @@ class SecureHandler(BaseHTTPRequestHandler):
             self.shutdown_state.touch(tab_id)
         self.send_json({"ok": True}, cache=False)
 
-    def send_html(self) -> None:
+    def send_shell(self, route: str) -> None:
+        payload = shell_html(route).encode("utf-8")
+        self.send_response(200)
+        self.send_common_headers(cache=False, html_page=True)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def send_frame(self, route: str, add_frame_base: bool = False) -> None:
+        route = validate_frame_route(route)
+        if self.html_path is not None:
+            self.send_html(frame_route=route, add_frame_base=add_frame_base)
+            return
+        if self.proxy_target is not None:
+            parsed = urllib.parse.urlsplit(route)
+            request_target = urllib.parse.urlunsplit(("", "", parsed.path, parsed.query, ""))
+            self.proxy_request(
+                request_target=request_target,
+                frame_route=route,
+                add_frame_base=add_frame_base,
+            )
+            return
+        self.send_error_json(404, "not found")
+
+    def send_html(self, frame_route: Optional[str] = None, add_frame_base: bool = False) -> None:
         assert self.html_path is not None
         try:
             html_text = self.html_path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             html_text = self.html_path.read_text(encoding="utf-8", errors="replace")
-        payload_text, nonce, _ = inject_assets(html_text)
+        payload_text, nonce, _ = inject_assets(
+            html_text,
+            frame_route=frame_route,
+            add_frame_base=add_frame_base,
+        )
         payload = payload_text.encode("utf-8")
         self.send_response(200)
         self.send_common_headers(html_page=True)
@@ -3713,7 +3890,12 @@ class SecureHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
-    def proxy_request(self) -> None:
+    def proxy_request(
+        self,
+        request_target: Optional[str] = None,
+        frame_route: Optional[str] = None,
+        add_frame_base: bool = False,
+    ) -> None:
         assert self.proxy_target is not None
         if self.headers.get("Upgrade", "").lower() == "websocket":
             self.proxy_websocket()
@@ -3728,7 +3910,7 @@ class SecureHandler(BaseHTTPRequestHandler):
             self.send_error_json(400, "invalid Content-Length")
             return
         target = self.proxy_target
-        path = target.path_for(self.path)
+        path = target.path_for(request_target if request_target is not None else self.path)
         conn = target.connection()
         headers = self.proxy_headers(target)
         body: Any = b""
@@ -3746,12 +3928,16 @@ class SecureHandler(BaseHTTPRequestHandler):
         content_type = dict((k.lower(), v) for k, v in response_headers).get("content-type", "")
         content_encoding = dict((k.lower(), v) for k, v in response_headers).get("content-encoding", "")
         is_html_response = "text/html" in content_type.lower() and not content_encoding
-        should_inject_html = self.command != "HEAD" and is_html_response and self.should_inject_html_response()
+        should_inject_html = (
+            self.command != "HEAD"
+            and is_html_response
+            and (frame_route is not None or self.should_inject_html_response())
+        )
         if (
             self.command != "HEAD"
             and "text/html" in content_type.lower()
             and content_encoding
-            and self.should_inject_html_response()
+            and (frame_route is not None or self.should_inject_html_response())
             and not SecureHandler.warned_encoded_html
         ):
             SecureHandler.warned_encoded_html = True
@@ -3784,7 +3970,15 @@ class SecureHandler(BaseHTTPRequestHandler):
             text = data.decode(response.headers.get_content_charset() or "utf-8", errors="replace")
             nonce = secrets.token_urlsafe(16)
             response_headers, csp_warning = patch_response_csp(response_headers, nonce)
-            text, _, csp_warning = inject_assets(text, nonce, csp_warning)
+            if frame_route is not None:
+                response_headers = allow_same_origin_frame_ancestors(response_headers)
+            text, _, csp_warning = inject_assets(
+                text,
+                nonce,
+                csp_warning,
+                frame_route=frame_route,
+                add_frame_base=add_frame_base,
+            )
             # The body was re-encoded to UTF-8 above; leaving the upstream charset
             # in the header/meta would garble non-UTF-8 (e.g. Shift_JIS) pages.
             text = force_utf8_meta_charset(text)
@@ -3856,6 +4050,9 @@ class SecureHandler(BaseHTTPRequestHandler):
             return fetch_dest == "document"
         accept = self.headers.get("Accept", "")
         return "text/html" in accept.lower()
+
+    def is_frame_navigation_request(self) -> bool:
+        return self.headers.get("Sec-Fetch-Dest", "").strip().lower() == "iframe"
 
     def send_proxy_connection_error(self, exc: BaseException, target: "ProxyTarget") -> None:
         if self.is_document_navigation_request():
@@ -3964,7 +4161,9 @@ class SecureHandler(BaseHTTPRequestHandler):
     def send_common_headers(self, cache: bool = True, html_page: bool = False) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         if html_page:
-            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            if not self.legacy_overlay:
+                self.send_header("Content-Security-Policy", "frame-ancestors 'self'")
         if not cache:
             self.send_header("Cache-Control", "no-store")
         origin = self.headers.get("Origin", "")
@@ -4119,6 +4318,7 @@ def make_handler(
     shutdown_state: AutoShutdownState,
     html_path: Optional[Path] = None,
     proxy_target: Optional[ProxyTarget] = None,
+    legacy_overlay: bool = False,
 ) -> type[SecureHandler]:
     html_root = Path(os.path.realpath(html_path.parent)) if html_path else None
 
@@ -4131,6 +4331,7 @@ def make_handler(
     ReviewHandler.html_root = html_root
     ReviewHandler.shutdown_state = shutdown_state
     ReviewHandler.proxy_target = proxy_target
+    ReviewHandler.legacy_overlay = legacy_overlay
     return ReviewHandler
 
 
@@ -4228,7 +4429,7 @@ def run_server(args: argparse.Namespace) -> int:
     feedback_path = real_path(args.feedback_json) if args.feedback_json else feedback_path_for(html_path)
     store = FeedbackStore(feedback_path, html_path.stem, str(html_path))
     shutdown_state = AutoShutdownState(enabled=not args.no_auto_shutdown)
-    handler = make_handler(store, args.bind, shutdown_state, html_path=html_path)
+    handler = make_handler(store, args.bind, shutdown_state, html_path=html_path, legacy_overlay=args.legacy_overlay)
     server, port, bind_error = bind_review_server(args.bind, args.port, handler)
     if server is None:
         report_bind_failure(args.port, bind_error)
@@ -4263,7 +4464,7 @@ def run_proxy(args: argparse.Namespace) -> int:
     feedback_path = real_path(args.feedback_json) if args.feedback_json else real_path("akaire-proxy.feedback.json")
     store = FeedbackStore(feedback_path, "proxy", args.target_url)
     shutdown_state = AutoShutdownState(enabled=not args.no_auto_shutdown)
-    handler = make_handler(store, args.bind, shutdown_state, proxy_target=target)
+    handler = make_handler(store, args.bind, shutdown_state, proxy_target=target, legacy_overlay=args.legacy_overlay)
     server, port, bind_error = bind_review_server(args.bind, args.port, handler)
     if server is None:
         report_bind_failure(args.port, bind_error)
@@ -4712,6 +4913,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="keep running after all browser tabs close (default: auto-shutdown once idle)",
     )
     serve.add_argument("--no-browser", action="store_true", help=no_browser_help)
+    serve.add_argument(
+        "--legacy-overlay",
+        action="store_true",
+        help="use the pre-1.1 direct overlay instead of the iframe shell",
+    )
     serve.set_defaults(func=run_server)
 
     proxy = subparsers.add_parser(
@@ -4750,6 +4956,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="keep running after all browser tabs close (default: auto-shutdown once idle)",
     )
     proxy.add_argument("--no-browser", action="store_true", help=no_browser_help)
+    proxy.add_argument(
+        "--legacy-overlay",
+        action="store_true",
+        help="use the pre-1.1 direct overlay instead of the iframe shell",
+    )
     proxy.set_defaults(func=run_proxy)
 
     mcp = subparsers.add_parser("mcp", help="run stdio MCP server for a feedback JSON")

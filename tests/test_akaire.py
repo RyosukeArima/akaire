@@ -4725,7 +4725,7 @@ def test_109_bind_review_server_auto_scan_handles_overflow_error_without_crashin
         def __init__(self, addr: tuple[str, int], handler: type) -> None:
             raise OverflowError("bind(): port must be 0-65535")
 
-    bind_review_server.__globals__["ThreadingHTTPServer"] = OverflowingServer
+    bind_review_server.__globals__["ThreadingHTTPServerNoReverseDNS"] = OverflowingServer
 
     server, port, err = bind_review_server("127.0.0.1", None, secure_handler_cls)
     assert server is None
@@ -5543,3 +5543,24 @@ def test_128_comments_polling_supports_etag_conditional_304(tmp_path: Path) -> N
         assert len(json.loads(body3)) == 1
     finally:
         stop_inprocess_server(server, thread)
+
+
+def test_129_bind_review_server_does_not_perform_reverse_dns_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Regression: HTTPServer.server_bind() (the stdlib default) calls
+    # socket.getfqdn(host), which does a reverse DNS lookup. On hosts with
+    # slow or broken PTR records (observed on GitHub's macOS CI runners) this
+    # blocks server startup for several seconds. bind_review_server must bind
+    # without triggering that lookup.
+    namespace = load_script_globals()
+    bind_review_server = namespace["bind_review_server"]
+    secure_handler_cls = namespace["SecureHandler"]
+
+    def fail_if_called(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError("socket.getfqdn must not be called when binding the review server")
+
+    monkeypatch.setattr(socket, "getfqdn", fail_if_called)
+
+    server, port, err = bind_review_server("127.0.0.1", free_port(), secure_handler_cls)
+    assert server is not None, err
+    assert port > 0
+    server.server_close()

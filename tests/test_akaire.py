@@ -5591,10 +5591,15 @@ def test_130_shell_html_uses_real_route_and_has_panel_adoption_contract() -> Non
     rendered = namespace["shell_html"]("/reports/detail?sort=new#summary")
     assert 'id="akaire-content-frame"' in rendered
     assert 'src="/reports/detail?sort=new#summary"' in rendered
+    assert "width:calc(100% - var(--akaire-panel-width))" in rendered
+    assert "body.akaire-sidebar-collapsed #akaire-content-frame{width:100%}" in rendered
+    assert "#akaire-content-frame{position:fixed;inset:" not in rendered
+    assert "body.akaire-shell-host #akaire-floating-button{position:static" in rendered
     assert 'document.querySelectorAll("#akaire-panel,#akaire-sidebar-toggle")' in rendered
     assert "frame.contentWindow.__akaireToggleSidebar" in rendered
     assert "history.replaceState" in rendered
     assert "setInterval(syncRoute,250)" in rendered
+    assert "if (window.__AKAIRE_FRAME_MODE__) {\n      header.appendChild(floatingButton);" in namespace["JS"]
     assert "textarea.ownerDocument.activeElement === textarea" in namespace["JS"]
 
 

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nested same-origin iframe fixture</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; font: 16px/1.5 system-ui, sans-serif; color: #172033; }
+    main { padding: 40px; }
+    #app-nested-frame { display: block; width: 480px; height: 320px; margin-top: 24px; border: 1px solid #99a; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="host-target">アプリ本体のコンテンツ</h1>
+    <p>この下の iframe はアプリ自身が同一オリジンで埋め込んでいるもので、akaire のコンテンツフレームではありません。</p>
+    <!--
+      akaire's "serve" mode returns this same fixture for any same-origin
+      navigation, so this iframe's src can be any relative path: what matters
+      for the regression is that the browser reports Sec-Fetch-Dest: iframe
+      for this request too, exactly like akaire's own #akaire-content-frame,
+      even though it is nested one level deeper (inside the app's own page,
+      which is itself inside akaire's content frame).
+    -->
+    <iframe id="app-nested-frame" title="アプリが埋め込む同一オリジン iframe" src="/embedded/panel"></iframe>
+  </main>
+</body>
+</html>

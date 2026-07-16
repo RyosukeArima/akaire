@@ -1,10 +1,11 @@
 import { test, expect } from '@playwright/test';
-import { intersects, openShell, rect, startAkaire } from './helpers/akaire.mjs';
+import { assertLayoutInvariants, intersects, openShell, rect, startAkaire } from './helpers/akaire.mjs';
 
 test('shell serve: native window scroll updates listeners and preserves sticky positioning', async ({ page }) => {
   const server = await startAkaire({ fixture: 'scroll-behavior.html' });
   try {
     const frame = await openShell(page, server);
+    await assertLayoutInvariants(page, { frame });
     await frame.evaluate(() => window.scrollTo(0, 900));
     await expect.poll(() => frame.evaluate(() => Math.round(window.scrollY))).toBeGreaterThanOrEqual(890);
     await expect(frame.locator('#scroll-state')).toHaveClass(/scrolled/);
@@ -14,6 +15,7 @@ test('shell serve: native window scroll updates listeners and preserves sticky p
     })).toBeLessThanOrEqual(1);
     const stickyTop = await frame.locator('#sticky-marker').evaluate((element) => element.getBoundingClientRect().top);
     expect(Math.abs(stickyTop - 12)).toBeLessThanOrEqual(2);
+    await assertLayoutInvariants(page, { frame });
   } finally {
     await server.close();
   }
@@ -23,6 +25,7 @@ test('shell serve: viewport units, overflow, media query, and innerWidth use con
   const server = await startAkaire({ fixture: 'viewport-units.html' });
   try {
     const frame = await openShell(page, server);
+    await assertLayoutInvariants(page, { frame });
     const metrics = await frame.evaluate(() => {
       const banner = document.querySelector('#vw-banner').getBoundingClientRect();
       const vh = document.querySelector('#vh-section').getBoundingClientRect();
@@ -42,6 +45,7 @@ test('shell serve: viewport units, overflow, media query, and innerWidth use con
     expect(metrics.scrollWidth).toBe(metrics.clientWidth);
     expect(metrics.media).toBe('compact');
     expect(metrics.renderedInnerWidth).toBe(`innerWidth=${metrics.innerWidth}`);
+    await assertLayoutInvariants(page, { frame });
   } finally {
     await server.close();
   }
@@ -51,8 +55,10 @@ test('shell serve: fullscreen modal stays in content and fixed dropdown aligns t
   const server = await startAkaire({ fixture: 'modal-dropdown.html' });
   try {
     const frame = await openShell(page, server);
+    await assertLayoutInvariants(page, { frame });
     await frame.locator('#open-modal').click();
     await expect(frame.locator('#app-modal')).toHaveClass(/is-open/);
+    await assertLayoutInvariants(page, { frame });
     const panelRect = await rect(page.locator('#akaire-panel'));
     const frameRect = await rect(page.locator('#akaire-content-frame'));
     const modalRect = await rect(frame.locator('#app-modal'));
@@ -77,6 +83,7 @@ test('shell serve: fullscreen modal stays in content and fixed dropdown aligns t
     const dropdown = await rect(frame.locator('#app-dropdown'));
     expect(Math.abs(dropdown.left - trigger.left)).toBeLessThanOrEqual(2);
     expect(Math.abs(dropdown.top - (trigger.bottom + 8))).toBeLessThanOrEqual(2);
+    await assertLayoutInvariants(page, { frame });
   } finally {
     await server.close();
   }

@@ -1,5 +1,6 @@
 import { expect } from '@playwright/test';
 import { execFile, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { copyFile, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -242,4 +243,127 @@ export async function rect(locator) {
 
 export function intersects(a, b) {
   return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+// Structural geometry net (pillar 2 of the e2e rewrite): every test that
+// opens/collapses the sidebar, opens a drawer/modal, or navigates the SPA
+// must call this again afterwards, instead of measuring layout once and
+// trusting it holds. This is what makes a regression like "the shell iframe
+// silently renders at its ~300px intrinsic default width" (because the CSS
+// that pins it to `calc(100% - panel width)` got dropped) fail on *any* test
+// that reaches a given state, not just a single dedicated width assertion.
+export async function assertLayoutInvariants(page, options = {}) {
+  const { frame = null, collapsed = false } = options;
+  const viewport = page.viewportSize();
+  if (!viewport) throw new Error('assertLayoutInvariants requires a page with an explicit viewport size');
+
+  const shellOverflow = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }));
+  expect(
+    shellOverflow.scrollWidth - shellOverflow.clientWidth,
+    'shell document must never grow a horizontal scrollbar'
+  ).toBeLessThanOrEqual(1);
+
+  const panel = page.locator('#akaire-panel');
+  const panelRect = await rect(panel);
+  // The panel is pinned to the viewport's right edge and spans full height,
+  // in both shell (iframe) and legacy (overlay) hosts, and does not move
+  // when the reviewed content scrolls.
+  expect(Math.abs(panelRect.top), 'panel top must stay pinned to 0').toBeLessThanOrEqual(1);
+  expect(Math.abs(panelRect.bottom - viewport.height), 'panel bottom must stay pinned to viewport height').toBeLessThanOrEqual(1);
+  if (collapsed) {
+    expect(panelRect.left, 'collapsed panel must sit fully off-screen to the right').toBeGreaterThanOrEqual(viewport.width - 1);
+  } else {
+    expect(Math.abs(panelRect.right - viewport.width), 'expanded panel must reach the viewport right edge').toBeLessThanOrEqual(1);
+  }
+
+  const iframeLocator = page.locator('#akaire-content-frame');
+  const hasIframe = (await iframeLocator.count()) > 0;
+  if (!hasIframe) return; // legacy overlay mode has no separate content iframe to size
+
+  const iframeRect = await rect(iframeLocator);
+  const panelWidth = collapsed ? 0 : panelRect.width;
+  // The iframe and the (visible) panel must partition the viewport's full
+  // width exactly: no gap (unstyled background sliver) and no overlap (the
+  // iframe painting under/over the panel or past the viewport edge).
+  expect(
+    Math.abs(iframeRect.width + panelWidth - viewport.width),
+    `iframe width (${iframeRect.width}) + panel width (${panelWidth}) must equal viewport width (${viewport.width})`
+  ).toBeLessThanOrEqual(1);
+  if (collapsed) {
+    expect(Math.abs(iframeRect.width - viewport.width), 'collapsed iframe must span the full viewport width').toBeLessThanOrEqual(1);
+  } else {
+    expect(Math.abs(iframeRect.right - panelRect.left), 'iframe right edge must butt exactly against the panel left edge').toBeLessThanOrEqual(1);
+  }
+
+  if (frame) {
+    // The document *inside* the iframe must observe the same width the shell
+    // actually rendered the frame element at: a resize that never reflowed
+    // the embedded document is just as broken as one that never resized the
+    // element itself.
+    const frameInnerWidth = await frame.evaluate(() => window.innerWidth);
+    expect(
+      Math.abs(frameInnerWidth - iframeRect.width),
+      `frame contentWindow.innerWidth (${frameInnerWidth}) must track the iframe element's own width (${iframeRect.width})`
+    ).toBeLessThanOrEqual(2);
+  }
+}
+
+const SNAPSHOT_STABILIZER_CSS = `
+  *, *::before, *::after {
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
+    caret-color: transparent !important;
+  }
+`;
+
+// Visual-regression prep (pillar 3): strip everything that makes a pixel
+// diff non-deterministic between two runs *on the same platform* (mid-flight
+// CSS transitions, blinking carets, stray hover/focus state left over from a
+// previous action) without touching layout-affecting styles.
+export async function stabilizeForSnapshot(page, frame) {
+  await page.addStyleTag({ content: SNAPSHOT_STABILIZER_CSS });
+  if (frame) {
+    try {
+      await frame.addStyleTag({ content: SNAPSHOT_STABILIZER_CSS });
+    } catch {
+      // Cross-origin frames (not used by any current fixture) can't be styled
+      // from here; best effort only.
+    }
+  }
+  await page.evaluate(() => {
+    if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+  });
+  await page.mouse.move(0, 0);
+}
+
+// Cross-platform snapshot strategy: Playwright already namespaces baselines
+// per OS (the default snapshotPathTemplate includes `-{platform}`), so a
+// darwin-authored baseline and a linux CI baseline never collide or compare
+// against each other. What Playwright does *not* do on its own is treat a
+// missing baseline gracefully -- by default a missing PNG is a hard failure,
+// which would break CI the moment this suite lands on a platform nobody has
+// generated baselines for yet. This wrapper checks for the baseline file
+// first and skips (with a visible, actionable reason) instead of failing
+// when it is absent, so CI stays green until someone runs the suite once
+// with `--update-snapshots` on that platform and commits the resulting PNG.
+export async function expectStableScreenshot(testInfo, target, name, options) {
+  const snapshotPath = testInfo.snapshotPath(name);
+  // `--update-snapshots` runs must always reach the real toHaveScreenshot
+  // call (that's how a missing baseline actually gets written); only a
+  // normal run (`updateSnapshots === 'none'`) against a platform with no
+  // baseline yet degrades to a skip instead of a hard failure.
+  if (!existsSync(snapshotPath) && testInfo.config.updateSnapshots === 'none') {
+    testInfo.skip(
+      true,
+      `No baseline snapshot for platform "${process.platform}" yet at ${snapshotPath}. ` +
+        'Run `npx playwright test --update-snapshots` once on this platform and commit the generated PNG to enable this check.'
+    );
+    return;
+  }
+  await expect(target).toHaveScreenshot(name, options);
 }

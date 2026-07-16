@@ -1,16 +1,18 @@
 import { test, expect } from '@playwright/test';
-import { addComment, openShell, readFeedback, runCli, startAkaire, waitForComment } from './helpers/akaire.mjs';
+import { addComment, assertLayoutInvariants, openShell, readFeedback, runCli, startAkaire, waitForComment } from './helpers/akaire.mjs';
 
 test('shell serve: browser comment, feedback JSON, CLI reply/resolve, and polling form one loop', async ({ page }) => {
   const server = await startAkaire({ fixture: 'fixed-chrome.html' });
   try {
     const frame = await openShell(page, server);
+    await assertLayoutInvariants(page, { frame });
     const body = `shell-loop-${test.info().retry}`;
     await addComment({ page, content: frame, target: '#comment-target', body });
     const comment = await waitForComment(server.feedbackPath, body);
     expect(comment.selector).toBe('#comment-target');
     expect(comment.status).toBe('open');
     expect(comment.route).toBe('/');
+    await assertLayoutInvariants(page, { frame });
 
     await runCli('reply', server.feedbackPath, comment.id, 'E2E agent reply', '--author', 'codex');
     await expect.poll(async () => {
@@ -35,6 +37,7 @@ test('shell serve: browser comment, feedback JSON, CLI reply/resolve, and pollin
     await expect(resolvedCard).toBeVisible({ timeout: 12_000 });
     await expect(resolvedCard.locator('.akaire-status')).toHaveClass(/resolved/);
     await expect(frame.locator('#akaire-overlay-layer .akaire-element-badge')).toHaveCount(0);
+    await assertLayoutInvariants(page, { frame });
   } finally {
     await server.close();
   }

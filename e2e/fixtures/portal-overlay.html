@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Portal overlay fixture</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 1400px; font: 16px/1.5 system-ui, sans-serif; background: #f3f6fb; color: #172033; }
+    main { padding: 60px 44px; }
+    #comment-target { max-width: 640px; padding: 22px; border-radius: 10px; background: white; box-shadow: 0 4px 18px #18304b1a; }
+    /*
+      These two rules deliberately match how React portals (createPortal),
+      Radix/Headless UI dialogs, and most component-library dropdowns render:
+      the node is appended straight onto <body> -- a sibling of akaire's own
+      #akaire-panel / #akaire-modal-backdrop, not a descendant of any
+      in-page container -- and is positioned with `position: fixed` computed
+      from a trigger's own getBoundingClientRect(), not authored inline.
+    */
+    .portal-modal { position: fixed; inset: 0; z-index: 500; display: flex; align-items: center; justify-content: center; background: #0b1b3299; }
+    .portal-modal-card { width: 460px; padding: 28px; border-radius: 12px; background: white; box-shadow: 0 20px 60px #0b1b3240; }
+    .portal-dropdown { position: fixed; z-index: 501; width: 220px; padding: 14px; border-radius: 8px; background: white; border: 1px solid #43617d; box-shadow: 0 10px 28px #13294233; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>ポータル型オーバーレイ fixture</h1>
+    <p>ボタン押下時に body 直下へ動的に appendChild されるモーダル/ドロップダウンで、React ポータルの構造を模します。</p>
+    <section id="comment-target">
+      <h2>本体コンテンツのコメント対象</h2>
+      <p>この要素は body 直下に静的に存在します。</p>
+    </section>
+    <p><button id="open-portal-modal" type="button">ポータルモーダルを開く</button></p>
+    <p><button id="open-portal-dropdown" type="button">ポータルドロップダウンを開く</button></p>
+  </main>
+  <script>
+    (() => {
+      const mountModal = () => {
+        const node = document.createElement('div');
+        node.className = 'portal-modal';
+        node.id = 'portal-modal';
+        node.innerHTML = '<div class="portal-modal-card" id="portal-modal-card"><h2 id="portal-modal-target">ポータルモーダル内のコメント対象</h2><p>body に直接 appendChild されたノードです。</p><button id="close-portal-modal" type="button">閉じる</button></div>';
+        document.body.appendChild(node);
+        node.querySelector('#close-portal-modal').addEventListener('click', () => node.remove());
+        return node;
+      };
+      const mountDropdown = (trigger) => {
+        const node = document.createElement('div');
+        node.className = 'portal-dropdown';
+        node.id = 'portal-dropdown';
+        node.setAttribute('role', 'menu');
+        node.innerHTML = '<p id="portal-dropdown-target">ポータルドロップダウンのコメント対象</p>';
+        const rect = trigger.getBoundingClientRect();
+        node.style.left = `${rect.left}px`;
+        node.style.top = `${rect.bottom + 8}px`;
+        document.body.appendChild(node);
+        return node;
+      };
+      document.querySelector('#open-portal-modal').addEventListener('click', (event) => {
+        if (document.getElementById('portal-modal')) return;
+        mountModal();
+      });
+      document.querySelector('#open-portal-dropdown').addEventListener('click', (event) => {
+        const existing = document.getElementById('portal-dropdown');
+        if (existing) { existing.remove(); return; }
+        mountDropdown(event.currentTarget);
+      });
+    })();
+  </script>
+</body>
+</html>

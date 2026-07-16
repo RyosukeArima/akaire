@@ -1,10 +1,11 @@
 import { test, expect } from '@playwright/test';
-import { openShell, rect, startAkaire } from './helpers/akaire.mjs';
+import { assertLayoutInvariants, openShell, rect, startAkaire } from './helpers/akaire.mjs';
 
 test('shell serve: comment button lives in its own panel footer, never over the app iframe or the list, and cursor resets once a target is confirmed', async ({ page }) => {
   const server = await startAkaire({ fixture: 'fixed-chrome.html' });
   try {
     const frame = await openShell(page, server);
+    await assertLayoutInvariants(page, { frame });
     const panel = page.locator('#akaire-panel');
     const list = page.locator('#akaire-list');
     const button = page.locator('#akaire-floating-button');
@@ -31,6 +32,7 @@ test('shell serve: comment button lives in its own panel footer, never over the 
     await frame.locator('#comment-target').click();
     const modal = frame.locator('#akaire-modal-backdrop');
     await expect(modal).toBeVisible();
+    await assertLayoutInvariants(page, { frame });
     // Confirming a target must drop the crosshair immediately: the body no
     // longer carries the selecting class (the state that drives the
     // `body.akaire-selecting * { cursor: crosshair !important }` rule), and a
@@ -62,6 +64,7 @@ test('shell serve: a long comment list scrolls entirely above the footer button,
   const server = await startAkaire({ fixture: 'fixed-chrome.html' });
   try {
     const frame = await openShell(page, server);
+    await assertLayoutInvariants(page, { frame });
     const button = page.locator('#akaire-floating-button');
     const modal = frame.locator('#akaire-modal-backdrop');
 
@@ -82,6 +85,7 @@ test('shell serve: a long comment list scrolls entirely above the footer button,
     await list.evaluate((element) => { element.scrollTop = element.scrollHeight; });
     const lastCard = cards.last();
     await expect(lastCard).toBeInViewport();
+    await assertLayoutInvariants(page, { frame });
 
     const footerRect = await rect(button);
     const lastCardRect = await rect(lastCard);
@@ -112,6 +116,7 @@ test('shell serve: Escape cancels an in-progress selection before a target is co
   const server = await startAkaire({ fixture: 'fixed-chrome.html' });
   try {
     const frame = await openShell(page, server);
+    await assertLayoutInvariants(page, { frame });
     const button = page.locator('#akaire-floating-button');
 
     await button.click();
@@ -129,6 +134,7 @@ test('shell serve: Escape cancels an in-progress selection before a target is co
     // No modal should have appeared; Escape must cancel selection outright,
     // not merely clear its visual state while leaving something open.
     await expect(frame.locator('#akaire-modal-backdrop')).toHaveCount(0);
+    await assertLayoutInvariants(page, { frame });
   } finally {
     await server.close();
   }
@@ -154,6 +160,7 @@ test('shell serve: panel ownership, iframe width regression, fixed chrome reacha
     expect(Math.abs(iframeBefore.left)).toBeLessThanOrEqual(1);
     expect(Math.abs(innerWidth - (shellWidth - panelBefore.width))).toBeLessThanOrEqual(5);
     expect(Math.abs(iframeBefore.width - innerWidth)).toBeLessThanOrEqual(1);
+    await assertLayoutInvariants(page, { frame });
 
     await frame.evaluate(() => window.scrollTo(0, 1500));
     await expect.poll(() => frame.evaluate(() => Math.round(window.scrollY))).toBeGreaterThanOrEqual(1490);
@@ -162,6 +169,7 @@ test('shell serve: panel ownership, iframe width regression, fixed chrome reacha
     expect(Math.abs(panelAfter.left - panelBefore.left)).toBeLessThanOrEqual(1);
     const headerTop = await frame.locator('#app-header').evaluate((element) => element.getBoundingClientRect().top);
     expect(Math.abs(headerTop)).toBeLessThanOrEqual(1);
+    await assertLayoutInvariants(page, { frame });
 
     await frame.evaluate(() => window.scrollTo(0, 0));
     await expect.poll(() => frame.evaluate(() => Math.round(window.scrollY))).toBe(0);
@@ -186,15 +194,18 @@ test('shell serve: panel ownership, iframe width regression, fixed chrome reacha
     });
     expect(drawerProbe.hitDrawer).toBe(true);
     expect(drawerProbe.right).toBeLessThanOrEqual(drawerProbe.innerWidth + 1);
+    await assertLayoutInvariants(page, { frame });
 
     await page.keyboard.press(']');
     await expect.poll(() => frame.evaluate(() => window.innerWidth)).toBe(1440);
     await expect(page.locator('body')).toHaveClass(/akaire-sidebar-collapsed/);
     await expect.poll(() => rect(panel).then((value) => value.left)).toBeGreaterThanOrEqual(shellWidth - 1);
+    await assertLayoutInvariants(page, { frame, collapsed: true });
     await page.keyboard.press(']');
     await expect.poll(() => frame.evaluate(() => window.innerWidth)).toBe(innerWidth);
     await expect(page.locator('body')).not.toHaveClass(/akaire-sidebar-collapsed/);
     await expect.poll(() => rect(panel).then((value) => value.left)).toBeLessThanOrEqual(1081);
+    await assertLayoutInvariants(page, { frame });
   } finally {
     await server.close();
   }

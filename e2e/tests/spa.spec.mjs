@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { addComment, openShell, startAkaire, waitForComment } from './helpers/akaire.mjs';
+import { addComment, assertLayoutInvariants, openShell, startAkaire, waitForComment } from './helpers/akaire.mjs';
 
 test('shell serve: History API route sync and route-scoped comment badges', async ({ page }) => {
   const server = await startAkaire({ fixture: 'spa.html' });
@@ -7,17 +7,20 @@ test('shell serve: History API route sync and route-scoped comment badges', asyn
     const frame = await openShell(page, server, '/route-a');
     await expect(frame.locator('#route-a-view')).toBeVisible();
     await expect.poll(() => new URL(page.url()).searchParams.get('path')).toBe('/route-a');
+    await assertLayoutInvariants(page, { frame });
 
     const bodyA = `route-a-${test.info().retry}`;
     await addComment({ page, content: frame, target: '#route-a-target', body: bodyA });
     const commentA = await waitForComment(server.feedbackPath, bodyA);
     expect(commentA.route).toBe('/route-a');
+    await assertLayoutInvariants(page, { frame });
 
     await frame.locator('#go-b').click();
     await expect(frame.locator('#route-b-view')).toBeVisible();
     await expect.poll(() => new URL(page.url()).searchParams.get('path')).toBe('/route-b');
     await expect(frame.locator('#akaire-overlay-layer .akaire-element-badge')).toHaveCount(0);
     await expect(page.locator(`.akaire-card[data-comment-id="${commentA.id}"] .akaire-route`)).toHaveClass(/is-off-route/);
+    await assertLayoutInvariants(page, { frame });
 
     const bodyB = `route-b-${test.info().retry}`;
     await addComment({ page, content: frame, target: '#route-b-target', body: bodyB });
@@ -33,6 +36,7 @@ test('shell serve: History API route sync and route-scoped comment badges', asyn
     await expect(frame.locator(`#akaire-overlay-layer .akaire-element-badge[data-comment-id="${commentB.id}"]`)).toHaveCount(0);
     await expect(page.locator(`.akaire-card[data-comment-id="${commentA.id}"] .akaire-route`)).not.toHaveClass(/is-off-route/);
     await expect(page.locator(`.akaire-card[data-comment-id="${commentB.id}"] .akaire-route`)).toHaveClass(/is-off-route/);
+    await assertLayoutInvariants(page, { frame });
   } finally {
     await server.close();
   }

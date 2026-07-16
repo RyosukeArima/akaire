@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Modal and dropdown fixture</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 1800px; font: 16px/1.5 system-ui, sans-serif; background: #edf3f8; }
+    main { padding: 90px 56px; }
+    #open-modal { padding: 12px 18px; }
+    #app-modal { display: none; position: fixed; z-index: 30; inset: 0; align-items: center; justify-content: center; background: #09182b99; }
+    #app-modal.is-open { display: flex; }
+    #modal-card { width: 520px; min-height: 280px; padding: 36px; background: white; border-radius: 12px; }
+    #dropdown-trigger { margin-top: 18px; padding: 10px 14px; }
+    #app-dropdown { display: none; position: fixed; z-index: 31; width: 230px; padding: 12px; border: 1px solid #43617d; background: white; box-shadow: 0 8px 24px #13294233; }
+    #app-dropdown.is-open { display: block; }
+  </style>
+</head>
+<body>
+  <main><button id="open-modal" type="button">全画面モーダルを開く</button></main>
+  <div id="app-modal" role="dialog" aria-modal="true" aria-hidden="true">
+    <section id="modal-card">
+      <h1 id="comment-target">アプリのモーダル</h1>
+      <p>iframe のコンテンツ領域だけを覆います。</p>
+      <button id="dropdown-trigger" type="button">ドロップダウンを開く</button>
+    </section>
+  </div>
+  <div id="app-dropdown" role="menu">trigger の矩形から fixed 配置</div>
+  <script>
+    (() => {
+      const modal = document.querySelector('#app-modal');
+      const trigger = document.querySelector('#dropdown-trigger');
+      const dropdown = document.querySelector('#app-dropdown');
+      document.querySelector('#open-modal').addEventListener('click', () => {
+        modal.classList.add('is-open');
+        modal.setAttribute('aria-hidden', 'false');
+      });
+      trigger.addEventListener('click', () => {
+        const rect = trigger.getBoundingClientRect();
+        dropdown.style.left = `${rect.left}px`;
+        dropdown.style.top = `${rect.bottom + 8}px`;
+        dropdown.classList.add('is-open');
+      });
+    })();
+  </script>
+</body>
+</html>

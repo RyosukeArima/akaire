@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>History API SPA fixture</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: #f1f5f9; }
+    nav { display: flex; gap: 12px; padding: 20px 36px; background: #17385b; }
+    nav button { padding: 9px 15px; }
+    #app { margin: 44px; padding: 32px; border-radius: 12px; background: white; }
+  </style>
+</head>
+<body>
+  <nav aria-label="SPA routes">
+    <button id="go-a" type="button">Route A</button>
+    <button id="go-b" type="button">Route B</button>
+  </nav>
+  <main id="app"></main>
+  <script>
+    (() => {
+      const app = document.querySelector('#app');
+      const normalizeRoute = () => window.location.pathname === '/route-b' ? '/route-b' : '/route-a';
+      const render = () => {
+        const route = normalizeRoute();
+        app.innerHTML = route === '/route-b'
+          ? '<section id="route-b-view"><h1>Route B view</h1><p id="route-b-target">Route B only target</p></section>'
+          : '<section id="route-a-view"><h1>Route A view</h1><p id="route-a-target">Route A only target</p></section>';
+      };
+      const navigate = (route) => {
+        history.pushState({ route }, '', route);
+        window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+      };
+      document.querySelector('#go-a').addEventListener('click', () => navigate('/route-a'));
+      document.querySelector('#go-b').addEventListener('click', () => navigate('/route-b'));
+      window.addEventListener('popstate', render);
+      if (window.location.pathname === '/') history.replaceState({}, '', '/route-a');
+      render();
+    })();
+  </script>
+</body>
+</html>

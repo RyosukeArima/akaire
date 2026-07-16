@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Viewport units fixture</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; font: 16px/1.5 system-ui, sans-serif; }
+    #vw-banner { position: absolute; z-index: 1; width: 100vw; padding: 18px; background: #173f67; color: white; }
+    #vh-section { height: 100vh; padding: 32px; background: #eaf2f7; }
+    #mq-flag::after { content: "wide"; }
+    @media (max-width: 1100px) {
+      #mq-flag::after { content: "compact"; }
+      body { --fixture-media: compact; }
+    }
+  </style>
+</head>
+<body>
+  <div id="vw-banner">100vw banner</div>
+  <section id="vh-section">
+    <div id="inner-width">innerWidth=unknown</div>
+    <div id="mq-flag" data-testid="media-flag">media=</div>
+    <div id="comment-target">viewport fixture のコメント対象</div>
+  </section>
+  <script>
+    (() => {
+      const output = document.querySelector('#inner-width');
+      const render = () => { output.textContent = `innerWidth=${window.innerWidth}`; };
+      window.addEventListener('resize', render);
+      render();
+    })();
+  </script>
+</body>
+</html>

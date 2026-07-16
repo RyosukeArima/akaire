@@ -64,6 +64,10 @@ akaire proxy http://127.0.0.1:3000 --feedback-json ./app.feedback.json
 
 ブラウザで「+ コメント追加」を押し、対象要素をクリックして付箋コメントを保存します。保存先を明確にし、AI エージェントへ同じパスを渡せるよう、`--feedback-json` の指定を推奨します。
 
+v1.1 以降の既定はシェル方式です。対象ページを iframe 内に表示し、akaire のパネルをその外側に置きます。DevTools を横に開くのと同じ考え方でアプリの表示領域そのものを確保するため、アプリ側の fixed ヘッダー、ドロワー、モーダル、右下 UI とパネルが競合しません。
+
+従来方式が必要な場合は `--legacy-overlay` を付けると、対象ページへパネルを直接重ねる旧オーバーレイ方式で起動できます。
+
 `--feedback-json` を省略した場合の既定は、`serve` は **HTML と同じディレクトリ**の `<名前>.feedback.json`、`proxy` は**カレントディレクトリ**の `akaire-proxy.feedback.json` で、モードによって場所が異なります。また、feedback JSON をリポジトリにコミットしたくない場合は、プロジェクトの `.gitignore` に `*.feedback.json` を追加してください。
 
 ## AI エージェント連携
@@ -186,6 +190,18 @@ akaire は認証機構を持たないローカルツールで、トラストバ�
 環境変数の値が不正・範囲外・空文字の場合は、stderr に警告を出したうえで既定値にフォールバックします（プロセスは停止しません）。有効範囲は `AKAIRE_DEFAULT_PORT` が 1–65535、秒数系（`AKAIRE_SHUTDOWN_GRACE_SECONDS` / `AKAIRE_IDLE_TIMEOUT_SECONDS` / `AKAIRE_HEARTBEAT_SWEEP_SECONDS`）が非負の有限数です。
 
 ブラウザを開かずに起動した場合（`--no-browser` / `AKAIRE_NO_BROWSER=1`）、ブラウザセッションが一度も張られないと `AKAIRE_IDLE_TIMEOUT_SECONDS`（既定300秒）で自動終了します。エージェント用に長時間立てておく場合は `--no-auto-shutdown` を併用してください。
+
+## 開発者向け
+
+回帰 E2E はリポジトリ同梱の fixture に対して、既定のシェル方式、`--legacy-overlay`、`proxy` を Chromium で検証します。
+
+```sh
+cd e2e
+npm ci
+npx playwright test
+```
+
+通常の Python テストとは依存を分離しており、Node.js / Playwright は `e2e/` 内だけで使用します。
 
 ## フィードバック
 

@@ -37,3 +37,39 @@ test('shell serve: History API route sync and route-scoped comment badges', asyn
     await server.close();
   }
 });
+
+test('shell serve: the shell tab title and favicon mirror the reviewed app instead of staying fixed on "akaire"', async ({ page }) => {
+  const server = await startAkaire({ fixture: 'spa.html' });
+  try {
+    const frame = await openShell(page, server, '/route-a');
+    await expect(frame.locator('#route-a-view')).toBeVisible();
+
+    await expect.poll(() => page.title()).toBe('Route A view');
+    const faviconHrefA = await frame.evaluate(() => document.getElementById('app-favicon').href);
+    await expect.poll(() => page.locator('link#akaire-favicon').getAttribute('href')).toBe(faviconHrefA);
+
+    await frame.locator('#go-b').click();
+    await expect(frame.locator('#route-b-view')).toBeVisible();
+    // Title/favicon sync piggybacks on the existing 250ms route-sync poll, so
+    // an SPA navigation (no full page load) must still be picked up without
+    // waiting for another #akaire-content-frame `load` event.
+    await expect.poll(() => page.title()).toBe('Route B view');
+
+    await frame.locator('#go-a').click();
+    await expect(frame.locator('#route-a-view')).toBeVisible();
+    await expect.poll(() => page.title()).toBe('Route A view');
+  } finally {
+    await server.close();
+  }
+});
+
+test('shell serve: the shell tab title falls back to "akaire" when the reviewed app has no title', async ({ page }) => {
+  const server = await startAkaire({ fixture: 'no-title.html' });
+  try {
+    const frame = await openShell(page, server);
+    await expect(frame.locator('#no-title-target')).toBeVisible();
+    await expect.poll(() => page.title()).toBe('akaire');
+  } finally {
+    await server.close();
+  }
+});

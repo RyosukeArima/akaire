@@ -3498,13 +3498,25 @@ const frame=document.getElementById("akaire-content-frame");let routeTimer=null;
 function setCollapsed(value){document.body.classList.toggle("akaire-sidebar-collapsed",Boolean(value));}
 window.__akaireSetSidebarCollapsed=setCollapsed;
 function syncRoute(){try{const loc=frame.contentWindow.location;const route=loc.pathname+loc.search+loc.hash;if(route.indexOf("/__akaire__/frame")===0)return;const url=new URL(window.location.href);url.pathname="/";url.search="";url.hash="";url.searchParams.set("path",route);history.replaceState(history.state,"",url.pathname+url.search);}catch(error){}}
+function syncTitle(){try{const title=(frame.contentDocument&&frame.contentDocument.title||"").trim();document.title=title||"akaire";}catch(error){}}
+function syncFavicon(){
+  try{
+    const doc=frame.contentDocument;if(!doc)return;
+    const link=doc.querySelector('link[rel~="icon"]');const href=link?link.href:"";
+    let el=document.getElementById("akaire-favicon");
+    if(!href){if(el)el.remove();return;}
+    if(!el){el=document.createElement("link");el.id="akaire-favicon";el.rel="icon";document.head.appendChild(el);}
+    if(el.getAttribute("href")!==href)el.href=href;
+  }catch(error){}
+}
+function syncChrome(){syncRoute();syncTitle();syncFavicon();}
 function adoptPanel(){
   let doc;try{doc=frame.contentDocument;}catch(error){return;}
   if(!doc)return;const panel=doc.getElementById("akaire-panel");const toggle=doc.getElementById("akaire-sidebar-toggle");
   document.querySelectorAll("#akaire-panel,#akaire-sidebar-toggle").forEach(function(node){node.remove();});
   if(panel)document.body.appendChild(panel);if(toggle)document.body.appendChild(toggle);
   try{setCollapsed(Boolean(frame.contentWindow.__akaireGetSidebarCollapsed&&frame.contentWindow.__akaireGetSidebarCollapsed()));}catch(error){}
-  syncRoute();if(routeTimer)clearInterval(routeTimer);routeTimer=setInterval(syncRoute,250);
+  syncChrome();if(routeTimer)clearInterval(routeTimer);routeTimer=setInterval(syncChrome,250);
 }
 frame.addEventListener("load",function(){window.setTimeout(adoptPanel,0);});
 document.addEventListener("keydown",function(event){if(event.key!=="]"||/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName)||event.target.isContentEditable)return;try{if(frame.contentWindow.__akaireToggleSidebar){event.preventDefault();frame.contentWindow.__akaireToggleSidebar();}}catch(error){};});

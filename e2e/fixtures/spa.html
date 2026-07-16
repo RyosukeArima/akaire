@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>History API SPA fixture</title>
+  <link id="app-favicon" rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%232563eb'/%3E%3C/svg%3E">
   <style>
     * { box-sizing: border-box; }
     html, body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: #f1f5f9; }
@@ -27,6 +28,7 @@
         app.innerHTML = route === '/route-b'
           ? '<section id="route-b-view"><h1>Route B view</h1><p id="route-b-target">Route B only target</p></section>'
           : '<section id="route-a-view"><h1>Route A view</h1><p id="route-a-target">Route A only target</p></section>';
+        document.title = route === '/route-b' ? 'Route B view' : 'Route A view';
       };
       const navigate = (route) => {
         history.pushState({ route }, '', route);

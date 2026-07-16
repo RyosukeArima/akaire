@@ -5599,7 +5599,10 @@ def test_130_shell_html_uses_real_route_and_has_panel_adoption_contract() -> Non
     assert 'document.querySelectorAll("#akaire-panel,#akaire-sidebar-toggle")' in rendered
     assert "frame.contentWindow.__akaireToggleSidebar" in rendered
     assert "history.replaceState" in rendered
-    assert "setInterval(syncRoute,250)" in rendered
+    assert "setInterval(syncChrome,250)" in rendered
+    assert 'document.title=title||"akaire"' in rendered
+    assert 'link[rel~="icon"]' in rendered
+    assert 'el.id="akaire-favicon"' in rendered
     assert 'className: "akaire-panel-footer"' in namespace["JS"]
     assert "footer.appendChild(floatingButton);\n      panelEl.appendChild(footer);" in namespace["JS"]
     assert "textarea.ownerDocument.activeElement === textarea" in namespace["JS"]

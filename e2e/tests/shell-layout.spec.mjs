@@ -1,6 +1,51 @@
 import { test, expect } from '@playwright/test';
 import { openShell, rect, startAkaire } from './helpers/akaire.mjs';
 
+test('shell serve: comment button is pinned to the panel bottom-right and cursor resets once a target is confirmed', async ({ page }) => {
+  const server = await startAkaire({ fixture: 'fixed-chrome.html' });
+  try {
+    const frame = await openShell(page, server);
+    const panel = page.locator('#akaire-panel');
+    const button = page.locator('#akaire-floating-button');
+
+    const panelRect = await rect(panel);
+    const buttonRect = await rect(button);
+
+    // The trigger must stay inside the panel's own bounds (not floating over
+    // the reviewed app's iframe) ...
+    expect(buttonRect.left).toBeGreaterThanOrEqual(panelRect.left - 1);
+    expect(buttonRect.right).toBeLessThanOrEqual(panelRect.right + 1);
+    expect(buttonRect.bottom).toBeLessThanOrEqual(panelRect.bottom + 1);
+    // ... and sit in the panel's bottom half, independent of the comment
+    // list's own scroll position, matching the v1.0 bottom-right placement.
+    const panelMidY = (panelRect.top + panelRect.bottom) / 2;
+    expect(buttonRect.top).toBeGreaterThanOrEqual(panelMidY);
+
+    await button.click();
+    await expect(frame.locator('body')).toHaveClass(/akaire-selecting/);
+    const crosshairWhileSelecting = await frame.evaluate(() => getComputedStyle(document.body).cursor);
+    expect(crosshairWhileSelecting).not.toBe('pointer');
+
+    await frame.locator('#comment-target').click();
+    const modal = frame.locator('#akaire-modal-backdrop');
+    await expect(modal).toBeVisible();
+    // Confirming a target must drop the crosshair immediately: the body no
+    // longer carries the selecting class (the state that drives the
+    // `body.akaire-selecting * { cursor: crosshair !important }` rule), and a
+    // concrete descendant inside the modal (the save button, whose own rule
+    // is `cursor: pointer`) proves the crosshair override is actually gone.
+    await expect(frame.locator('body')).not.toHaveClass(/akaire-selecting/);
+    const cursorAfterConfirm = await frame.evaluate(() => getComputedStyle(document.body).cursor);
+    expect(cursorAfterConfirm).not.toBe('crosshair');
+    const saveButtonCursor = await modal
+      .getByRole('button', { name: '保存', exact: true })
+      .evaluate((element) => getComputedStyle(element).cursor);
+    expect(saveButtonCursor).toBe('pointer');
+  } finally {
+    await server.close();
+  }
+});
+
 test('shell serve: panel ownership, iframe width regression, fixed chrome reachability, and ] collapse', async ({ page }) => {
   const server = await startAkaire({ fixture: 'fixed-chrome.html' });
   try {

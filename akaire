@@ -100,7 +100,7 @@ def _env_positive_float(name: str, default: float) -> float:
     return value
 
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 DEFAULT_PORT = _env_int("AKAIRE_DEFAULT_PORT", 7777, 1, 65535)
 AUTO_PORT_FALLBACK_ATTEMPTS = 50
 DEFAULT_BIND = "127.0.0.1"
@@ -1039,11 +1039,14 @@ JS = r"""
     floatingButton.addEventListener("click", function () {
       selectionMode ? stopSelectionMode() : startSelectionMode();
     });
-    // In shell mode the panel is adopted by the parent document. Keeping the
-    // trigger inside that panel preserves its frame-owned event listener while
-    // avoiding a fixed akaire control over the application's bottom-right UI.
+    // In shell mode the panel is adopted by the parent document. Appending the
+    // trigger as the panel's own last child (after the list) keeps it pinned
+    // to the panel's bottom-right corner via CSS (screen bottom-right, since
+    // the panel is pinned to the screen edge) independent of list scrolling,
+    // while staying inside the panel bounds instead of floating over the
+    // reviewed app's iframe.
     if (window.__AKAIRE_FRAME_MODE__) {
-      header.appendChild(floatingButton);
+      panelEl.appendChild(floatingButton);
     } else {
       document.body.appendChild(floatingButton);
     }
@@ -1739,11 +1742,20 @@ JS = r"""
     floatingButton.textContent = "選択中";
   }
 
-  function stopSelectionMode() {
-    selectionMode = false;
+  // Turns off the crosshair cursor and the "選択中" button state without
+  // touching selectionMode/selectedTarget bookkeeping. Called the instant an
+  // element is confirmed (the comment modal opens) so the pointer and the
+  // button both reflect that the user is no longer actively picking a target,
+  // even though selectionMode stays true until the modal is dismissed.
+  function exitSelectingVisualState() {
     document.body.classList.remove("akaire-selecting");
     floatingButton.classList.remove("is-selecting");
     floatingButton.textContent = "+ コメント追加";
+  }
+
+  function stopSelectionMode() {
+    selectionMode = false;
+    exitSelectingVisualState();
     clearHover();
     if (selectedTarget) selectedTarget.classList.remove("akaire-selected-target");
     selectedTarget = null;
@@ -1811,6 +1823,10 @@ JS = r"""
   }
 
   function showModal(selector, selectedText, context) {
+    // The target is confirmed the instant this modal opens: drop the
+    // crosshair cursor now instead of leaving it until cancel/save, otherwise
+    // every control inside the modal (buttons, textareas) inherits crosshair.
+    exitSelectingVisualState();
     const backdrop = createElement("div", {
       id: "akaire-modal-backdrop",
       attrs: { "data-akaire-ui": "1" }
@@ -3427,7 +3443,8 @@ def shell_html(route: str) -> str:
 html,body{margin:0;width:100%;height:100%;overflow:hidden}body.akaire-shell-host{margin:0!important;background:#fff}
 #akaire-content-frame{position:fixed;top:0;left:0;width:calc(100% - var(--akaire-panel-width));height:100%;border:0;display:block;transition:width 180ms ease;background:#fff}
 body.akaire-sidebar-collapsed #akaire-content-frame{width:100%}
-body.akaire-shell-host #akaire-floating-button{position:static;display:block;width:100%;margin:12px 0 0;padding:10px 12px;border-radius:8px;box-shadow:none}
+body.akaire-shell-host #akaire-list{padding-bottom:64px}
+body.akaire-shell-host #akaire-floating-button{position:absolute;left:auto;top:auto;right:16px;bottom:16px;width:auto;margin:0;padding:12px 18px;border-radius:999px;box-shadow:0 10px 24px rgba(37,99,235,.28);z-index:20}
 body.akaire-shell-host #akaire-overlay-layer,body.akaire-shell-host #akaire-modal-backdrop{display:none!important}
 </style></head><body class="akaire-shell-host">
 <iframe id="akaire-content-frame" name="akaire-content" title="レビュー対象ページ" src=\"""" + html.escape(frame_src, quote=True) + """\"></iframe>

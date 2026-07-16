@@ -388,7 +388,7 @@ def mcp_tool_payload(response: dict) -> dict:
 
 def test_01_mcp_stdio_server_starts(tmp_path: Path):
     version = subprocess.run([str(SCRIPT), "--version"], check=True, capture_output=True, text=True)
-    assert version.stdout.strip() == "akaire 1.1.0"
+    assert version.stdout.strip() == "akaire 1.1.1"
     feedback = tmp_path / "mcp.feedback.json"
     write_feedback(feedback, [])
     proc = subprocess.Popen(
@@ -4528,7 +4528,7 @@ def test_100_invalid_akaire_env_values_fall_back_to_defaults_without_crashing():
         )
         assert result.returncode == 0, (extra_env, result.stderr)
         assert "Traceback" not in result.stderr, (extra_env, result.stderr)
-        assert result.stdout.strip() == "akaire 1.1.0"
+        assert result.stdout.strip() == "akaire 1.1.1"
 
 
 def test_101_html_review_prefixed_env_vars_no_longer_affect_idle_timeout(tmp_path: Path):
@@ -5594,12 +5594,13 @@ def test_130_shell_html_uses_real_route_and_has_panel_adoption_contract() -> Non
     assert "width:calc(100% - var(--akaire-panel-width))" in rendered
     assert "body.akaire-sidebar-collapsed #akaire-content-frame{width:100%}" in rendered
     assert "#akaire-content-frame{position:fixed;inset:" not in rendered
-    assert "body.akaire-shell-host #akaire-floating-button{position:static" in rendered
+    assert "body.akaire-shell-host #akaire-floating-button{position:absolute" in rendered
+    assert "body.akaire-shell-host #akaire-list{padding-bottom:" in rendered
     assert 'document.querySelectorAll("#akaire-panel,#akaire-sidebar-toggle")' in rendered
     assert "frame.contentWindow.__akaireToggleSidebar" in rendered
     assert "history.replaceState" in rendered
     assert "setInterval(syncRoute,250)" in rendered
-    assert "if (window.__AKAIRE_FRAME_MODE__) {\n      header.appendChild(floatingButton);" in namespace["JS"]
+    assert "if (window.__AKAIRE_FRAME_MODE__) {\n      panelEl.appendChild(floatingButton);" in namespace["JS"]
     assert "textarea.ownerDocument.activeElement === textarea" in namespace["JS"]
 
 

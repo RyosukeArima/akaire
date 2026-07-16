@@ -5594,13 +5594,14 @@ def test_130_shell_html_uses_real_route_and_has_panel_adoption_contract() -> Non
     assert "width:calc(100% - var(--akaire-panel-width))" in rendered
     assert "body.akaire-sidebar-collapsed #akaire-content-frame{width:100%}" in rendered
     assert "#akaire-content-frame{position:fixed;inset:" not in rendered
-    assert "body.akaire-shell-host #akaire-floating-button{position:absolute" in rendered
-    assert "body.akaire-shell-host #akaire-list{padding-bottom:" in rendered
+    assert "body.akaire-shell-host .akaire-panel-footer{flex:0 0 auto" in rendered
+    assert "body.akaire-shell-host #akaire-floating-button{position:static" in rendered
     assert 'document.querySelectorAll("#akaire-panel,#akaire-sidebar-toggle")' in rendered
     assert "frame.contentWindow.__akaireToggleSidebar" in rendered
     assert "history.replaceState" in rendered
     assert "setInterval(syncRoute,250)" in rendered
-    assert "if (window.__AKAIRE_FRAME_MODE__) {\n      panelEl.appendChild(floatingButton);" in namespace["JS"]
+    assert 'className: "akaire-panel-footer"' in namespace["JS"]
+    assert "footer.appendChild(floatingButton);\n      panelEl.appendChild(footer);" in namespace["JS"]
     assert "textarea.ownerDocument.activeElement === textarea" in namespace["JS"]
 
 

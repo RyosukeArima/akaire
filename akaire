@@ -823,6 +823,13 @@ body.akaire-selecting * {
   resize: vertical;
 }
 
+.akaire-field textarea.akaire-field-readonly {
+  background: #f1f5f9;
+  color: #475569;
+  cursor: default;
+  resize: none;
+}
+
 .akaire-field code {
   display: block;
   overflow: hidden;
@@ -942,6 +949,17 @@ JS = r"""
   }
 
   function init() {
+    // This same injected script runs both in akaire's own single-level
+    // content frame (the legitimate shell iframe, exactly one level below
+    // the shell's top window) and, unavoidably, inside any same-origin
+    // iframe the reviewed app itself embeds one level deeper still (e.g. a
+    // Next.js app rendering /valuemap/xxx in its own <iframe>). The server
+    // cannot tell those two requests apart (both report Sec-Fetch-Dest:
+    // iframe), so the distinction has to be made here at runtime: only a
+    // frame whose parent IS the top window is the real content frame. A
+    // deeper-nested app iframe stays completely inert instead of building a
+    // second panel/toggle/button inside the app's own UI.
+    if (window.__AKAIRE_FRAME_MODE__ && window.parent !== window.top) return;
     sidebarCollapsed = readSidebarCollapsed();
     document.body.classList.add("akaire-active-body");
     if (window.__AKAIRE_FRAME_MODE__) document.body.classList.add("akaire-frame-body");
@@ -1039,14 +1057,16 @@ JS = r"""
     floatingButton.addEventListener("click", function () {
       selectionMode ? stopSelectionMode() : startSelectionMode();
     });
-    // In shell mode the panel is adopted by the parent document. Appending the
-    // trigger as the panel's own last child (after the list) keeps it pinned
-    // to the panel's bottom-right corner via CSS (screen bottom-right, since
-    // the panel is pinned to the screen edge) independent of list scrolling,
-    // while staying inside the panel bounds instead of floating over the
-    // reviewed app's iframe.
     if (window.__AKAIRE_FRAME_MODE__) {
-      panelEl.appendChild(floatingButton);
+      // The panel is a 3-row flex column in shell mode: header / scrollable
+      // list / footer. Putting the trigger in its own footer row (the
+      // panel's last flex child, never absolutely positioned over the list)
+      // keeps it out of the app's iframe entirely while guaranteeing the
+      // list's own scroll area ends above it, so the last comment card is
+      // never hidden behind the button.
+      const footer = createElement("div", { className: "akaire-panel-footer" });
+      footer.appendChild(floatingButton);
+      panelEl.appendChild(footer);
     } else {
       document.body.appendChild(floatingButton);
     }
@@ -1791,6 +1811,22 @@ JS = r"""
       }
       if (event.key === "Escape" && selectionMode) stopSelectionMode();
     });
+    // The footer trigger button lives in the shell host document after
+    // adoption (see createShell), so once it has focus (e.g. right after the
+    // user clicks it to start selecting) a keydown fires on that document,
+    // not this one, and would never reach the listener above. Mirror just the
+    // Escape-cancels-selection behavior onto the top window too, so Escape
+    // reliably cancels an in-progress selection no matter which document
+    // currently holds focus.
+    if (window.__AKAIRE_FRAME_MODE__ && window.top !== window) {
+      try {
+        window.top.document.addEventListener("keydown", function (event) {
+          if (event.key === "Escape" && selectionMode) stopSelectionMode();
+        });
+      } catch (error) {
+        // Same-origin is assumed for akaire's own shell; ignore otherwise.
+      }
+    }
   }
 
   function clearHover() {
@@ -1835,7 +1871,10 @@ JS = r"""
     const head = createElement("div", { className: "akaire-modal-head", text: "コメント追加" });
     const body = createElement("div", { className: "akaire-modal-body" });
     const targetField = createField("対象", "code", selector);
-    const selectedField = createField("選択テキスト", "textarea", selectedText, "akaire-selected-text");
+    // The selected text is the anchor for what this comment points at; it must
+    // stay read-only so a comment can never drift from the element it was
+    // filed against.
+    const selectedField = createField("選択テキスト", "textarea", selectedText, "akaire-selected-text", { readOnly: true });
     const commentField = createField("コメント", "textarea", "", "akaire-comment-body");
     const errorEl = createElement("div", { id: "akaire-modal-error", className: "akaire-modal-error" });
     append(body, targetField, selectedField, commentField, errorEl);
@@ -1886,7 +1925,7 @@ JS = r"""
     });
   }
 
-  function createField(labelText, kind, value, id) {
+  function createField(labelText, kind, value, id, options) {
     const field = createElement("div", { className: "akaire-field" });
     const label = createElement("label", { text: labelText });
     if (id) label.setAttribute("for", id);
@@ -1895,6 +1934,11 @@ JS = r"""
       input = createElement("code", { text: value || "" });
     } else {
       input = createElement("textarea", { id: id || "", text: value || "" });
+      if (options && options.readOnly) {
+        input.readOnly = true;
+        input.setAttribute("aria-readonly", "true");
+        input.classList.add("akaire-field-readonly");
+      }
     }
     append(field, label, input);
     return field;
@@ -3443,8 +3487,8 @@ def shell_html(route: str) -> str:
 html,body{margin:0;width:100%;height:100%;overflow:hidden}body.akaire-shell-host{margin:0!important;background:#fff}
 #akaire-content-frame{position:fixed;top:0;left:0;width:calc(100% - var(--akaire-panel-width));height:100%;border:0;display:block;transition:width 180ms ease;background:#fff}
 body.akaire-sidebar-collapsed #akaire-content-frame{width:100%}
-body.akaire-shell-host #akaire-list{padding-bottom:64px}
-body.akaire-shell-host #akaire-floating-button{position:absolute;left:auto;top:auto;right:16px;bottom:16px;width:auto;margin:0;padding:12px 18px;border-radius:999px;box-shadow:0 10px 24px rgba(37,99,235,.28);z-index:20}
+body.akaire-shell-host .akaire-panel-footer{flex:0 0 auto;padding:12px 14px;border-top:1px solid #e5e7eb;background:#ffffff}
+body.akaire-shell-host #akaire-floating-button{position:static;display:block;width:100%;margin:0;padding:11px 14px;border-radius:8px;box-shadow:none}
 body.akaire-shell-host #akaire-overlay-layer,body.akaire-shell-host #akaire-modal-backdrop{display:none!important}
 </style></head><body class="akaire-shell-host">
 <iframe id="akaire-content-frame" name="akaire-content" title="レビュー対象ページ" src=\"""" + html.escape(frame_src, quote=True) + """\"></iframe>

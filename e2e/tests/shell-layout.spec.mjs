@@ -1,14 +1,16 @@
 import { test, expect } from '@playwright/test';
 import { openShell, rect, startAkaire } from './helpers/akaire.mjs';
 
-test('shell serve: comment button is pinned to the panel bottom-right and cursor resets once a target is confirmed', async ({ page }) => {
+test('shell serve: comment button lives in its own panel footer, never over the app iframe or the list, and cursor resets once a target is confirmed', async ({ page }) => {
   const server = await startAkaire({ fixture: 'fixed-chrome.html' });
   try {
     const frame = await openShell(page, server);
     const panel = page.locator('#akaire-panel');
+    const list = page.locator('#akaire-list');
     const button = page.locator('#akaire-floating-button');
 
     const panelRect = await rect(panel);
+    const listRect = await rect(list);
     const buttonRect = await rect(button);
 
     // The trigger must stay inside the panel's own bounds (not floating over
@@ -16,10 +18,10 @@ test('shell serve: comment button is pinned to the panel bottom-right and cursor
     expect(buttonRect.left).toBeGreaterThanOrEqual(panelRect.left - 1);
     expect(buttonRect.right).toBeLessThanOrEqual(panelRect.right + 1);
     expect(buttonRect.bottom).toBeLessThanOrEqual(panelRect.bottom + 1);
-    // ... and sit in the panel's bottom half, independent of the comment
-    // list's own scroll position, matching the v1.0 bottom-right placement.
-    const panelMidY = (panelRect.top + panelRect.bottom) / 2;
-    expect(buttonRect.top).toBeGreaterThanOrEqual(panelMidY);
+    // ... and sit in a dedicated footer row below the comment list (the panel
+    // is a header / list / footer flex column), never overlapping the list's
+    // own scrollable area.
+    expect(buttonRect.top).toBeGreaterThanOrEqual(listRect.bottom - 1);
 
     await button.click();
     await expect(frame.locator('body')).toHaveClass(/akaire-selecting/);
@@ -41,6 +43,92 @@ test('shell serve: comment button is pinned to the panel bottom-right and cursor
       .getByRole('button', { name: '保存', exact: true })
       .evaluate((element) => getComputedStyle(element).cursor);
     expect(saveButtonCursor).toBe('pointer');
+
+    // The "選択テキスト" field is the anchor for what the comment points at;
+    // it must stay read-only so the comment can never drift from the element
+    // it was actually filed against.
+    const selectedTextField = modal.locator('#akaire-selected-text');
+    await expect(selectedTextField).toHaveJSProperty('readOnly', true);
+    const beforeEdit = await selectedTextField.inputValue();
+    await selectedTextField.click();
+    await page.keyboard.type('tampered');
+    await expect(selectedTextField).toHaveValue(beforeEdit);
+  } finally {
+    await server.close();
+  }
+});
+
+test('shell serve: a long comment list scrolls entirely above the footer button, never hiding the last card', async ({ page }) => {
+  const server = await startAkaire({ fixture: 'fixed-chrome.html' });
+  try {
+    const frame = await openShell(page, server);
+    const button = page.locator('#akaire-floating-button');
+    const modal = frame.locator('#akaire-modal-backdrop');
+
+    // Fill the list with enough cards to force scrolling inside #akaire-list.
+    for (let index = 0; index < 12; index += 1) {
+      await button.click();
+      await frame.locator('#comment-target').click();
+      await modal.locator('#akaire-comment-body').fill(`Comment ${index}`);
+      await modal.getByRole('button', { name: '保存', exact: true }).click();
+      await expect(modal).toBeHidden();
+    }
+
+    const list = page.locator('#akaire-list');
+    const cards = page.locator('.akaire-card');
+    await expect(cards).toHaveCount(12);
+    await expect.poll(() => list.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true);
+
+    await list.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+    const lastCard = cards.last();
+    await expect(lastCard).toBeInViewport();
+
+    const footerRect = await rect(button);
+    const lastCardRect = await rect(lastCard);
+    // The last card's bottom edge must sit above the footer button, and the
+    // footer must not paint over it (a real hit-test at the card's own
+    // bottom-most visible point must resolve to the card itself, not the
+    // button sitting on top of it).
+    expect(lastCardRect.bottom).toBeLessThanOrEqual(footerRect.top + 1);
+    // The panel (list + cards + footer button) lives in the shell host's own
+    // top-level document after adoption, not inside the reviewed app's
+    // iframe, so the hit-test must run against the top page.
+    const hitsCard = await page.evaluate(
+      ([x, y]) => Boolean(document.elementFromPoint(x, y)?.closest('.akaire-card')),
+      [lastCardRect.left + 10, lastCardRect.bottom - 2]
+    );
+    expect(hitsCard).toBe(true);
+    const hitsFooterButton = await page.evaluate(
+      ([x, y]) => Boolean(document.elementFromPoint(x, y)?.closest('#akaire-floating-button')),
+      [lastCardRect.left + 10, lastCardRect.bottom - 2]
+    );
+    expect(hitsFooterButton).toBe(false);
+  } finally {
+    await server.close();
+  }
+});
+
+test('shell serve: Escape cancels an in-progress selection before a target is confirmed', async ({ page }) => {
+  const server = await startAkaire({ fixture: 'fixed-chrome.html' });
+  try {
+    const frame = await openShell(page, server);
+    const button = page.locator('#akaire-floating-button');
+
+    await button.click();
+    await expect(frame.locator('body')).toHaveClass(/akaire-selecting/);
+    await expect(button).toHaveClass(/is-selecting/);
+    const targetLocator = frame.locator('#comment-target');
+    const crosshairWhileSelecting = await targetLocator.evaluate((element) => getComputedStyle(element).cursor);
+    expect(crosshairWhileSelecting).toBe('crosshair');
+
+    await page.keyboard.press('Escape');
+    await expect(frame.locator('body')).not.toHaveClass(/akaire-selecting/);
+    await expect(button).not.toHaveClass(/is-selecting/);
+    const cursorAfterEscape = await targetLocator.evaluate((element) => getComputedStyle(element).cursor);
+    expect(cursorAfterEscape).not.toBe('crosshair');
+    // No modal should have appeared; Escape must cancel selection outright,
+    // not merely clear its visual state while leaving something open.
+    await expect(frame.locator('#akaire-modal-backdrop')).toHaveCount(0);
   } finally {
     await server.close();
   }

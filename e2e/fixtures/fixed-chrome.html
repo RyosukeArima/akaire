@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fixed chrome fixture</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; font: 16px/1.5 system-ui, sans-serif; color: #172033; }
+    body { background: #f4f7fb; }
+    #app-header { position: fixed; z-index: 20; inset: 0 0 auto 0; height: 64px; display: flex; align-items: center; padding: 0 24px 0 220px; background: #17365d; color: white; }
+    #left-nav { position: fixed; z-index: 21; inset: 0 auto 0 0; width: 196px; padding: 82px 18px 18px; background: #0d2440; color: white; }
+    main { min-height: 2600px; padding: 96px 44px 120px 240px; }
+    .card { max-width: 680px; margin: 0 0 36px; padding: 24px; border-radius: 12px; background: white; box-shadow: 0 4px 20px #18304b1a; }
+    #open-drawer { padding: 10px 16px; }
+    #drawer-backdrop { display: none; position: fixed; z-index: 40; inset: 0; background: #07162c80; }
+    #drawer-backdrop.is-open { display: block; }
+    #app-drawer { position: fixed; z-index: 41; top: 0; right: 0; bottom: 0; width: min(420px, 82vw); padding: 88px 28px 28px; background: white; box-shadow: -8px 0 28px #0b193733; transform: translateX(105%); transition: transform 80ms linear; }
+    #app-drawer.is-open { transform: translateX(0); }
+    #drawer-probe { padding: 24px; border: 2px solid #2d66a5; background: #e9f3ff; }
+    #app-toast { position: fixed; z-index: 30; right: 22px; bottom: 22px; width: 260px; padding: 14px 18px; border-radius: 10px; background: #176b47; color: white; }
+  </style>
+</head>
+<body>
+  <header id="app-header" data-testid="fixed-header">固定ヘッダー</header>
+  <nav id="left-nav">固定ナビゲーション</nav>
+  <main>
+    <section class="card" id="comment-target">
+      <h1>固定UIの共存検証</h1>
+      <p>この要素はコメント対象です。</p>
+      <button id="open-drawer" type="button">右ドロワーを開く</button>
+    </section>
+    <section class="card"><h2>長いページ</h2><p>1500px以上のスクロールを発生させます。</p></section>
+  </main>
+  <div id="drawer-backdrop"></div>
+  <aside id="app-drawer" aria-hidden="true">
+    <h2>アプリの右ドロワー</h2>
+    <div id="drawer-probe">ドロワー中央の到達性プローブ</div>
+  </aside>
+  <div id="app-toast" role="status">右下トースト</div>
+  <script>
+    (() => {
+      const drawer = document.querySelector('#app-drawer');
+      const backdrop = document.querySelector('#drawer-backdrop');
+      document.querySelector('#open-drawer').addEventListener('click', () => {
+        drawer.classList.add('is-open');
+        drawer.setAttribute('aria-hidden', 'false');
+        backdrop.classList.add('is-open');
+      });
+      backdrop.addEventListener('click', () => {
+        drawer.classList.remove('is-open');
+        drawer.setAttribute('aria-hidden', 'true');
+        backdrop.classList.remove('is-open');
+      });
+    })();
+  </script>
+</body>
+</html>

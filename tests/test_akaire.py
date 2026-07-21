@@ -115,6 +115,11 @@ def start_review_server(
     env = os.environ.copy()
     env["AKAIRE_NO_BROWSER"] = "1"
     env["AKAIRE_SHUTDOWN_GRACE_SECONDS"] = "1"
+    # Most of this suite exercises the review API, not the shell UI, so it
+    # keeps running the older single-document overlay via the human-only
+    # AKAIRE_LEGACY_OVERLAY=1 escape hatch (the retired --legacy-overlay CLI
+    # flag is covered separately by the removal tests below).
+    env["AKAIRE_LEGACY_OVERLAY"] = "1"
     if env_extra:
         env.update(env_extra)
     proc = subprocess.Popen(
@@ -125,7 +130,6 @@ def start_review_server(
             str(html_path),
             "--port",
             str(port),
-            "--legacy-overlay",
             *extra,
         ],
         stdout=subprocess.PIPE,
@@ -142,6 +146,7 @@ def start_review_server_for_html(html_path: Path, *extra: str) -> tuple[subproce
     env = os.environ.copy()
     env["AKAIRE_NO_BROWSER"] = "1"
     env["AKAIRE_SHUTDOWN_GRACE_SECONDS"] = "1"
+    env["AKAIRE_LEGACY_OVERLAY"] = "1"
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -150,7 +155,6 @@ def start_review_server_for_html(html_path: Path, *extra: str) -> tuple[subproce
             str(html_path),
             "--port",
             str(port),
-            "--legacy-overlay",
             *extra,
         ],
         stdout=subprocess.PIPE,
@@ -347,6 +351,7 @@ def start_proxy(
     env["AKAIRE_NO_BROWSER"] = "1"
     env["AKAIRE_SHUTDOWN_GRACE_SECONDS"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
+    env["AKAIRE_LEGACY_OVERLAY"] = "1"
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -357,7 +362,6 @@ def start_proxy(
             str(port),
             "--feedback-json",
             str(feedback),
-            "--legacy-overlay",
             *extra,
         ],
         stdout=subprocess.PIPE,
@@ -388,7 +392,7 @@ def mcp_tool_payload(response: dict) -> dict:
 
 def test_01_mcp_stdio_server_starts(tmp_path: Path):
     version = subprocess.run([str(SCRIPT), "--version"], check=True, capture_output=True, text=True)
-    assert version.stdout.strip() == "akaire 1.1.1"
+    assert version.stdout.strip() == "akaire 1.2.0"
     feedback = tmp_path / "mcp.feedback.json"
     write_feedback(feedback, [])
     proc = subprocess.Popen(
@@ -4528,7 +4532,7 @@ def test_100_invalid_akaire_env_values_fall_back_to_defaults_without_crashing():
         )
         assert result.returncode == 0, (extra_env, result.stderr)
         assert "Traceback" not in result.stderr, (extra_env, result.stderr)
-        assert result.stdout.strip() == "akaire 1.1.1"
+        assert result.stdout.strip() == "akaire 1.2.0"
 
 
 def test_101_html_review_prefixed_env_vars_no_longer_affect_idle_timeout(tmp_path: Path):
@@ -5689,7 +5693,7 @@ def test_133_internal_frame_endpoint_preserves_path_query_and_rejects_external_p
         stop_inprocess_server(server, thread)
 
 
-def test_134_legacy_overlay_flag_keeps_direct_injection(tmp_path: Path) -> None:
+def test_134_legacy_overlay_mode_keeps_direct_injection(tmp_path: Path) -> None:
     namespace = load_script_globals()
     html_path = tmp_path / "legacy.html"
     html_path.write_text("<!doctype html><html><body>Legacy target</body></html>", encoding="utf-8")
@@ -5733,15 +5737,97 @@ def test_135_shell_rejects_external_origin_but_allows_same_origin(tmp_path: Path
         stop_inprocess_server(server, thread)
 
 
-def test_136_help_exposes_legacy_overlay_for_serve_and_proxy() -> None:
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "serve", "--help"], capture_output=True, text=True, check=True
+def test_136_help_never_mentions_legacy_for_top_serve_and_proxy() -> None:
+    # --legacy-overlay was retired in 1.2.0: it must not appear anywhere an
+    # agent reads to learn the CLI, since re-launching with it was the exact
+    # regression (app sidebar covered by the panel) this retirement fixes.
+    for cli_args in (["--help"], ["serve", "--help"], ["proxy", "--help"]):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), *cli_args], capture_output=True, text=True, check=True
+        )
+        assert "legacy" not in result.stdout.lower(), (cli_args, result.stdout)
+
+
+def test_136a_legacy_overlay_flag_is_rejected_with_a_clear_error(tmp_path: Path) -> None:
+    html_path = tmp_path / "sample.html"
+    html_path.write_text("<!doctype html><html><body>x</body></html>", encoding="utf-8")
+    serve_result = subprocess.run(
+        [sys.executable, str(SCRIPT), "serve", str(html_path), "--legacy-overlay"],
+        capture_output=True,
+        text=True,
+        timeout=5,
     )
-    assert "--legacy-overlay" in result.stdout
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "proxy", "--help"], capture_output=True, text=True, check=True
+    assert serve_result.returncode == 1
+    assert "removed in 1.2.0" in serve_result.stderr
+    # The error must not teach agents about the env-var escape hatch.
+    assert "AKAIRE_LEGACY_OVERLAY" not in serve_result.stderr
+    assert "env" not in serve_result.stderr.lower()
+
+    proxy_result = subprocess.run(
+        [sys.executable, str(SCRIPT), "proxy", "http://127.0.0.1:1", "--legacy-overlay"],
+        capture_output=True,
+        text=True,
+        timeout=5,
     )
-    assert "--legacy-overlay" in result.stdout
+    assert proxy_result.returncode == 1
+    assert "removed in 1.2.0" in proxy_result.stderr
+    assert "AKAIRE_LEGACY_OVERLAY" not in proxy_result.stderr
+    assert "env" not in proxy_result.stderr.lower()
+
+
+def test_136b_akaire_legacy_overlay_env_var_starts_direct_injection(tmp_path: Path) -> None:
+    html_path = tmp_path / "sample.html"
+    html_path.write_text("<!doctype html><html><body>Env-flag target</body></html>", encoding="utf-8")
+    port = free_port()
+    feedback = tmp_path / "sample.feedback.json"
+    env = os.environ.copy()
+    env["AKAIRE_NO_BROWSER"] = "1"
+    env["AKAIRE_LEGACY_OVERLAY"] = "1"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "serve",
+            str(html_path),
+            "--port",
+            str(port),
+            "--feedback-json",
+            str(feedback),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        wait_http(port)
+        status, _headers, body = get(port)
+        assert status == 200
+        assert b"Env-flag target" in body
+        assert b"akaire-script" in body
+        assert b"akaire-content-frame" not in body
+    finally:
+        stop_proc(proc)
+
+
+def test_136c_mcp_tools_list_never_mentions_legacy(tmp_path: Path) -> None:
+    feedback = tmp_path / "empty.feedback.json"
+    write_feedback(feedback, [])
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "mcp", str(feedback)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        mcp_request(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        listed = mcp_request(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        for tool in listed["result"]["tools"]:
+            assert "legacy" not in tool["name"].lower()
+            assert "legacy" not in tool["description"].lower()
+    finally:
+        stop_proc(proc)
 
 
 def test_137_default_proxy_returns_shell_and_injects_its_same_origin_frame(

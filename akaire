@@ -100,7 +100,7 @@ def _env_positive_float(name: str, default: float) -> float:
     return value
 
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 DEFAULT_PORT = _env_int("AKAIRE_DEFAULT_PORT", 7777, 1, 65535)
 AUTO_PORT_FALLBACK_ATTEMPTS = 50
 DEFAULT_BIND = "127.0.0.1"
@@ -4479,6 +4479,28 @@ def should_auto_open_browser(no_browser_flag: bool) -> bool:
     return os.environ.get("AKAIRE_NO_BROWSER") != "1"
 
 
+def legacy_overlay_enabled() -> bool:
+    # Undocumented human-only escape hatch (README "troubleshooting" note
+    # only, never --help/MCP/error text) for the pre-1.2 direct overlay. Kept
+    # env-var-only on purpose so it never surfaces on a channel AI agents
+    # learn from, since agents re-launching with it was exactly the recurring
+    # regression (app sidebar covered by the panel) this retirement fixes.
+    return os.environ.get("AKAIRE_LEGACY_OVERLAY") == "1"
+
+
+LEGACY_OVERLAY_FLAG_REMOVED_MESSAGE = (
+    "error: --legacy-overlay was removed in 1.2.0; "
+    "the default shell mode coexists with the app's own UI"
+)
+
+
+def reject_legacy_overlay_flag(args: argparse.Namespace) -> bool:
+    if getattr(args, "legacy_overlay", False):
+        print(LEGACY_OVERLAY_FLAG_REMOVED_MESSAGE, file=sys.stderr)
+        return True
+    return False
+
+
 def print_startup_guidance(no_auto_shutdown: bool) -> None:
     if not no_auto_shutdown:
         grace_text = f"{AUTO_SHUTDOWN_GRACE_SECONDS:g}"
@@ -4503,6 +4525,8 @@ def print_ready_line(mode: str, url: str, port: int, feedback_path: Path, target
 
 
 def run_server(args: argparse.Namespace) -> int:
+    if reject_legacy_overlay_flag(args):
+        return 1
     html_path = real_path(args.html_path)
     if not html_path.is_file():
         print(f"error: HTML file not found: {html_path}", file=sys.stderr)
@@ -4510,7 +4534,7 @@ def run_server(args: argparse.Namespace) -> int:
     feedback_path = real_path(args.feedback_json) if args.feedback_json else feedback_path_for(html_path)
     store = FeedbackStore(feedback_path, html_path.stem, str(html_path))
     shutdown_state = AutoShutdownState(enabled=not args.no_auto_shutdown)
-    handler = make_handler(store, args.bind, shutdown_state, html_path=html_path, legacy_overlay=args.legacy_overlay)
+    handler = make_handler(store, args.bind, shutdown_state, html_path=html_path, legacy_overlay=legacy_overlay_enabled())
     server, port, bind_error = bind_review_server(args.bind, args.port, handler)
     if server is None:
         report_bind_failure(args.port, bind_error)
@@ -4537,6 +4561,8 @@ def run_server(args: argparse.Namespace) -> int:
 
 
 def run_proxy(args: argparse.Namespace) -> int:
+    if reject_legacy_overlay_flag(args):
+        return 1
     try:
         target = ProxyTarget(args.target_url, args.allow_remote)
     except ValueError as exc:
@@ -4545,7 +4571,7 @@ def run_proxy(args: argparse.Namespace) -> int:
     feedback_path = real_path(args.feedback_json) if args.feedback_json else real_path("akaire-proxy.feedback.json")
     store = FeedbackStore(feedback_path, "proxy", args.target_url)
     shutdown_state = AutoShutdownState(enabled=not args.no_auto_shutdown)
-    handler = make_handler(store, args.bind, shutdown_state, proxy_target=target, legacy_overlay=args.legacy_overlay)
+    handler = make_handler(store, args.bind, shutdown_state, proxy_target=target, legacy_overlay=legacy_overlay_enabled())
     server, port, bind_error = bind_review_server(args.bind, args.port, handler)
     if server is None:
         report_bind_failure(args.port, bind_error)
@@ -4994,11 +5020,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="keep running after all browser tabs close (default: auto-shutdown once idle)",
     )
     serve.add_argument("--no-browser", action="store_true", help=no_browser_help)
-    serve.add_argument(
-        "--legacy-overlay",
-        action="store_true",
-        help="use the pre-1.1 direct overlay instead of the iframe shell",
-    )
+    # Retired in 1.2.0 (kept only so a stale invocation gets a clear removal
+    # error via reject_legacy_overlay_flag() instead of argparse's generic
+    # "unrecognized arguments"). Deliberately not documented anywhere an AI
+    # agent would read it, including here: no --help text.
+    serve.add_argument("--legacy-overlay", action="store_true", help=argparse.SUPPRESS)
     serve.set_defaults(func=run_server)
 
     proxy = subparsers.add_parser(
@@ -5037,11 +5063,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="keep running after all browser tabs close (default: auto-shutdown once idle)",
     )
     proxy.add_argument("--no-browser", action="store_true", help=no_browser_help)
-    proxy.add_argument(
-        "--legacy-overlay",
-        action="store_true",
-        help="use the pre-1.1 direct overlay instead of the iframe shell",
-    )
+    # See the serve subparser's --legacy-overlay comment above: retired,
+    # kept only for a clear removal error, intentionally undocumented.
+    proxy.add_argument("--legacy-overlay", action="store_true", help=argparse.SUPPRESS)
     proxy.set_defaults(func=run_proxy)
 
     mcp = subparsers.add_parser("mcp", help="run stdio MCP server for a feedback JSON")

@@ -114,10 +114,13 @@ export async function startAkaire({ mode = 'serve', fixture, target, legacy = fa
   const workspace = await createFeedbackWorkspace();
   const source = mode === 'serve' ? path.join(FIXTURES_DIR, fixture) : target;
   const args = [AKAIRE, mode, source, '--feedback-json', workspace.feedbackPath, '--port', '0', '--bind', '127.0.0.1', '--no-browser', '--no-auto-shutdown'];
-  if (legacy) args.push('--legacy-overlay');
+  // The pre-1.2 --legacy-overlay CLI flag was retired (agents kept re-launching
+  // with it from stale --help memory, reintroducing the panel-covers-sidebar
+  // regression it was meant to be an escape hatch from). The legacy overlay is
+  // still exercised here, via the human-only AKAIRE_LEGACY_OVERLAY=1 env var.
   const child = spawn('python3', args, {
     cwd: REPO_DIR,
-    env: { ...process.env, AKAIRE_NO_BROWSER: '1' },
+    env: { ...process.env, AKAIRE_NO_BROWSER: '1', ...(legacy ? { AKAIRE_LEGACY_OVERLAY: '1' } : {}) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
